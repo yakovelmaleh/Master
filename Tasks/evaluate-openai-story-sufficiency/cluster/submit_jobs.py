@@ -34,10 +34,15 @@ EVALUATION_TASK = TASK.parent / "run-openai-sufficiency-evaluation"
 sys.path.insert(0, str(EVALUATION_TASK))
 from evaluation import STAGES as SAFE_EVAL_STAGES, queued_review as evaluation_review
 
+VALIDATION_INSPECTION_TASK = TASK.parent / "inspect-openai-sufficiency-validation"
+sys.path.insert(0, str(VALIDATION_INSPECTION_TASK))
+from inspect_validation import STAGE as VALIDATION_INSPECTION_STAGE, queued_review as validation_inspection_review
+
 MODEL_STAGES = ("preflight", "smoke", "validate", "seal", "test", "report")
 INSPECTION_STAGES = ("inspect-storage", "inspect-failure")
 EVALUATION_STAGES = tuple("eval-" + stage for stage in SAFE_EVAL_STAGES)
 STAGES = ("prepare", *INSPECTION_STAGES, *MODEL_STAGES, "diagnose-smoke", "resolve-smoke", "continue-smoke",
+          VALIDATION_INSPECTION_STAGE,
           *EVALUATION_STAGES)
 
 
@@ -122,6 +127,8 @@ def submit(args):
     continuation = continuation_review(root, external_path(args.continuation_review)) if args.stage == "continue-smoke" else None
     evaluation = (evaluation_review(root, external_path(args.evaluation_review), args.stage[5:], args.job_label)
                   if args.stage in EVALUATION_STAGES else None)
+    validation_inspection = (validation_inspection_review(root, external_path(args.validation_inspection_review))
+                             if args.stage == VALIDATION_INSPECTION_STAGE else None)
     directory = job_directory(root, args.stage, args.job_label)
     manifest = directory / "submission.json"
     script = render(args, manifest)
@@ -149,6 +156,7 @@ def submit(args):
             "resolution_approved": args.execute_approved_resolution,
             "continuation_approved": args.execute_approved_continuation,
             "evaluation_approved": args.execute_approved_evaluation,
+            "validation_inspection_approved": args.execute_approved_validation_inspection,
             "storage": str(storage), "run_id": run_id, "source": str(source),
             "study_sha256": digest(current), "launcher_sha256": file_hash(Path(__file__)),
             "script_sha256": file_hash(script_path),
@@ -167,6 +175,8 @@ def submit(args):
             plan["continuation_review"] = continuation
         if evaluation is not None:
             plan["evaluation_review"] = evaluation
+        if validation_inspection is not None:
+            plan["validation_inspection_review"] = validation_inspection
         # A lost sbatch response must not trigger another submission.
         exclusive_json(manifest, plan)
         job_id = subprocess.check_output(
@@ -196,6 +206,8 @@ def run_job(manifest):
         raise ValueError("Missing separate remaining-smoke approval.")
     if stage in EVALUATION_STAGES and plan.get("evaluation_approved") is not True:
         raise ValueError("Missing separate evaluation-job approval.")
+    if stage == VALIDATION_INSPECTION_STAGE and plan.get("validation_inspection_approved") is not True:
+        raise ValueError("Missing separate validation-failure inspection approval.")
     if stage not in (*MODEL_STAGES, *EVALUATION_STAGES, "inspect-failure") and plan.get("job_label") is not None:
         raise ValueError("Job labels require a reviewed model stage or failure inspection.")
     directory = job_directory(root, stage, plan.get("job_label"))
@@ -229,6 +241,10 @@ def run_job(manifest):
         review = plan["evaluation_review"]
         if evaluation_review(root, external_path(review["review_path"]), stage[5:], plan.get("job_label")) != review:
             raise ValueError("Queued evaluation review, stage or implementation changed.")
+    if stage == VALIDATION_INSPECTION_STAGE:
+        review = plan["validation_inspection_review"]
+        if validation_inspection_review(root, external_path(review["review_path"])) != review:
+            raise ValueError("Queued validation inspection review or evidence changed.")
     if stage in MODEL_STAGES:
         review = plan["model_review"]
         if model_review(root, stage, review["approval_path"], signature(plan["source"])) != review:
@@ -242,6 +258,28 @@ def run_job(manifest):
     status = {"status": "running", "job_id": job_id, "cloud_access": stage != "prepare"}
     write_json(status_path, status)
     try:
+        if stage == VALIDATION_INSPECTION_STAGE:
+            subprocess.run([
+                sys.executable, "-u", str(VALIDATION_INSPECTION_TASK / "inspect_validation.py"), "execute",
+                "--root", str(root), "--review", plan["validation_inspection_review"]["review_path"],
+                "--execute-approved-validation-inspection",
+            ], check=True)
+            result = read_json(directory / "inspection.json")
+            approved = read_json(plan["validation_inspection_review"]["review_path"])
+            if (result.get("schema") != "sufficiency-validation-inspection-v1"
+                    or result.get("review_sha256") != digest(approved)
+                    or type(result.get("model_calls")) is not int or result["model_calls"] != 0
+                    or result.get("authorizes_continuation") is not False
+                    or result.get("pending_matches_failure") is not True
+                    or result.get("preceding_operation_succeeded") is not True
+                    or type(result.get("inspection_requests_used")) is not int
+                    or not 0 <= result["inspection_requests_used"] <= 100):
+                raise ValueError("Validation inspection did not produce bounded snapshot evidence.")
+            write_json(status_path, {**status, "status": "succeeded", "model_calls": 0,
+                                    "inspection_requests_used": result["inspection_requests_used"],
+                                    "authorizes_continuation": False})
+            print("VALIDATION_INSPECTION_COMPLETE; no inference or continuation authorized.")
+            return
         if stage in EVALUATION_STAGES:
             subprocess.run([
                 sys.executable, "-u", str(EVALUATION_TASK / "evaluation.py"), "execute",
@@ -414,6 +452,8 @@ def main(argv=None):
     parser.add_argument("--continuation-review", type=Path, help="Separate private remaining-smoke review.")
     parser.add_argument("--execute-approved-evaluation", action="store_true")
     parser.add_argument("--evaluation-review", type=Path, help="Private bounded evaluation-job review.")
+    parser.add_argument("--validation-inspection-review", type=Path, help="Private validation-failure inspection review.")
+    parser.add_argument("--execute-approved-validation-inspection", action="store_true")
     parser.add_argument("--approval", type=Path, help="Private model approval, for preflight only.")
     parser.add_argument("--job-label", help="Unique label for a separately reviewed model-stage invocation.")
     parser.add_argument("--execute", type=Path, help=argparse.SUPPRESS)
@@ -421,6 +461,13 @@ def main(argv=None):
     if args.execute:
         run_job(args.execute)
     else:
+        if args.stage == VALIDATION_INSPECTION_STAGE:
+            if not args.validation_inspection_review or (
+                not args.execute_approved_validation_inspection and not args.dry_run
+            ):
+                parser.error("Validation inspection needs its own review and explicit execution consent.")
+        elif args.validation_inspection_review or args.execute_approved_validation_inspection:
+            parser.error("Validation inspection review/consent is only for inspect-validation-failure.")
         if args.stage in EVALUATION_STAGES:
             if not args.evaluation_review or not args.job_label or (
                 not args.execute_approved_evaluation and not args.dry_run
