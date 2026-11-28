@@ -134,6 +134,87 @@ class LauncherTests(unittest.TestCase):
         self.assertFalse(status["study_response_accepted"])
         self.assertFalse(status["authorizes_continuation"])
 
+    def test_validation_resolution_requires_distinct_policy_and_never_chains(self):
+        root = self.directory.parent.parent
+        launcher.write_json(root / "study.json", self.study)
+        launcher.write_json(root / "prepared.json", {})
+        path = self.storage / "validation-resolution-approved.json"
+        approved = {"fixture": True}
+        launcher.write_json(path, approved)
+        review = {"review_path": str(path), "review_sha256": "fixture", "implementation_sha256": "fixture"}
+        args = [*self.args, "--stage", "resolve-validation", "--validation-resolution-review", str(path)]
+        with patch.object(launcher.subprocess, "check_output") as commands, redirect_stderr(io.StringIO()):
+            for extra in ([], ["--execute-approved-resolution"], ["--execute-approved-validation-diagnostic"],
+                          ["--execute-approved-validation-resolution", "--job-label", "retry"]):
+                with self.subTest(extra=extra), self.assertRaises(SystemExit):
+                    launcher.main([*args, *extra])
+            commands.assert_not_called()
+        with patch.object(launcher.validation_resolution, "queued_review", return_value=review), patch.object(
+            launcher.subprocess, "check_output", side_effect=["", "904"]
+        ), redirect_stdout(io.StringIO()):
+            launcher.main([*args, "--execute-approved-validation-resolution"])
+        directory = root / "jobs/resolve-validation"
+        def completed(command, check):
+            self.assertTrue(check)
+            self.assertEqual(command[2:4], [
+                str(launcher.VALIDATION_RESOLUTION_TASK / "validation_resolution.py"), "resolve",
+            ])
+            self.assertIn("--execute-approved-validation-resolution", command)
+            launcher.write_json(directory / "resolution.json", {
+                "schema": "sufficiency-validation-resolution-v1", "review_sha256": launcher.digest(approved),
+                "resolved": True, "breached": False, "model_calls": 0, "pending_retained": False,
+                "study_response_accepted": True, "authorizes_continuation": False,
+                "storage_requests_used": 60, "full_scope_check": {"scope_approved": False},
+            })
+        with patch.dict(launcher.os.environ, {"SLURM_JOB_ID": "904"}), patch.object(
+            launcher.subprocess, "run", side_effect=completed
+        ) as run, redirect_stdout(io.StringIO()):
+            with patch.object(launcher.validation_resolution, "queued_review", return_value={**review, "changed": True}):
+                with self.assertRaisesRegex(ValueError, "Queued validation resolution"):
+                    launcher.run_job(directory / "submission.json")
+                run.assert_not_called()
+            with patch.object(launcher.validation_resolution, "queued_review", return_value=review):
+                launcher.run_job(directory / "submission.json")
+                with self.assertRaises(FileExistsError):
+                    launcher.run_job(directory / "submission.json")
+            run.assert_called_once()
+        status = launcher.read_json(directory / "worker-status.json")
+        self.assertTrue(status["study_response_accepted"])
+        self.assertFalse(status["authorizes_continuation"])
+
+    def test_eval_report_applies_replacement_annotation_and_binds_helper(self):
+        root = self.directory.parent.parent
+        launcher.write_json(root / "study.json", self.study)
+        launcher.write_json(root / "prepared.json", {})
+        path = self.storage / "report-approved.json"
+        approved = {"max_model_requests": 0, "storage_request_limit": 1000}
+        launcher.write_json(path, approved)
+        review = {"review_path": str(path), "review_sha256": "fixture", "implementation_sha256": "fixture"}
+        args = [*self.args, "--stage", "eval-report", "--evaluation-review", str(path),
+                "--job-label", "report-01", "--execute-approved-evaluation"]
+        with patch.object(launcher, "evaluation_review", return_value=review), patch.object(
+            launcher.subprocess, "check_output", side_effect=["", "905"]
+        ), redirect_stdout(io.StringIO()):
+            launcher.main(args)
+        directory = root / "jobs/eval-report-report-01"
+        def completed(*args, **kwargs):
+            launcher.write_json(directory / "result.json", {
+                "schema": "sufficiency-evaluation-job-result-v1", "stage": "report", "job_label": "report-01",
+                "review_sha256": launcher.digest(approved), "authorizes_next_job": False,
+                "model_requests": 0, "storage_requests_used": 100, "result": {"complete": True},
+            })
+        with patch.dict(launcher.os.environ, {"SLURM_JOB_ID": "905"}), patch.object(
+            launcher, "evaluation_review", return_value=review
+        ), patch.object(launcher.subprocess, "run", side_effect=completed) as run, patch.object(
+            launcher.validation_resolution, "annotate_report"
+        ) as annotate, redirect_stdout(io.StringIO()):
+            with patch.object(launcher.validation_resolution, "implementation_hash", return_value="changed"):
+                with self.assertRaisesRegex(ValueError, "report helper changed"):
+                    launcher.run_job(directory / "submission.json")
+                run.assert_not_called()
+            launcher.run_job(directory / "submission.json")
+            annotate.assert_called_once_with(root)
+
     def test_dry_run_and_master_discovery_do_not_submit(self):
         output = io.StringIO()
         with patch.object(launcher.subprocess, "check_output") as calls, redirect_stdout(output):
