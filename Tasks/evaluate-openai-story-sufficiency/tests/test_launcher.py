@@ -85,6 +85,55 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(status["model_calls"], 0)
         self.assertFalse(status["authorizes_continuation"])
 
+    def test_validation_diagnostic_requires_own_consent_and_keeps_study_blocked(self):
+        root = self.directory.parent.parent
+        launcher.write_json(root / "study.json", self.study)
+        launcher.write_json(root / "prepared.json", {})
+        path = self.storage / "validation-diagnostic-approved.json"
+        approved = {"fixture": True}
+        launcher.write_json(path, approved)
+        review = {"review_path": str(path), "review_sha256": "fixture", "implementation_sha256": "fixture"}
+        args = [*self.args, "--stage", "diagnose-validation", "--validation-diagnostic-review", str(path)]
+        with patch.object(launcher.subprocess, "check_output") as commands, redirect_stderr(io.StringIO()):
+            for extra in ([], ["--execute-approved-diagnostic"], ["--execute-approved-evaluation"],
+                          ["--execute-approved-validation-diagnostic", "--job-label", "retry"]):
+                with self.subTest(extra=extra), self.assertRaises(SystemExit):
+                    launcher.main([*args, *extra])
+            commands.assert_not_called()
+        with patch.object(launcher, "validation_diagnostic_review", return_value=review), patch.object(
+            launcher.subprocess, "check_output", side_effect=["", "903"]
+        ), redirect_stdout(io.StringIO()):
+            launcher.main([*args, "--execute-approved-validation-diagnostic"])
+        directory = root / "jobs/diagnose-validation"
+        def completed(command, check):
+            self.assertTrue(check)
+            self.assertEqual(command[2:4], [
+                str(launcher.VALIDATION_DIAGNOSTIC_TASK / "validation_diagnostic.py"), "diagnose",
+            ])
+            self.assertIn("--execute-approved-validation-diagnostic", command)
+            launcher.write_json(directory / "diagnostic.json", {
+                "schema": "sufficiency-validation-diagnostic-v1", "captured": {"review_sha256": launcher.digest(approved)},
+                "model_requests": 1, "diagnostic_only": True, "pending_retained": True,
+                "study_response_accepted": False, "authorizes_continuation": False,
+                "storage_requests_used": 70, "scorable_response": False,
+            })
+        with patch.dict(launcher.os.environ, {"SLURM_JOB_ID": "903"}), patch.object(
+            launcher.subprocess, "run", side_effect=completed
+        ) as run, redirect_stdout(io.StringIO()):
+            with patch.object(launcher, "validation_diagnostic_review", return_value={**review, "changed": True}):
+                with self.assertRaisesRegex(ValueError, "Queued validation diagnostic"):
+                    launcher.run_job(directory / "submission.json")
+                run.assert_not_called()
+            with patch.object(launcher, "validation_diagnostic_review", return_value=review):
+                launcher.run_job(directory / "submission.json")
+                with self.assertRaises(FileExistsError):
+                    launcher.run_job(directory / "submission.json")
+            run.assert_called_once()
+        status = launcher.read_json(directory / "worker-status.json")
+        self.assertTrue(status["diagnostic_recorded"])
+        self.assertFalse(status["study_response_accepted"])
+        self.assertFalse(status["authorizes_continuation"])
+
     def test_dry_run_and_master_discovery_do_not_submit(self):
         output = io.StringIO()
         with patch.object(launcher.subprocess, "check_output") as calls, redirect_stdout(output):
