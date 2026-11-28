@@ -270,6 +270,47 @@ class PreparationTests(RuntimeCase):
                         github.get(path)
                     sleep.assert_not_called()
 
+    def test_http_500_retries_same_request_with_exponential_backoff(self):
+        github = object.__new__(evidence.GitHub)
+        github.session = mock.Mock()
+        github.session.get.side_effect = [
+            *(self.github_response(500, {}) for _ in range(4)),
+            self.github_response(200, {"status": "ahead"}),
+        ]
+        path = "/repos/a/b/compare/" + "a" * 40 + "..." + "b" * 40
+        with mock.patch.object(evidence.time, "sleep") as sleep:
+            self.assertEqual({"status": "ahead"}, github.get(path, {"per_page": 100}))
+            self.assertEqual([mock.call(2), mock.call(4), mock.call(8), mock.call(16)], sleep.call_args_list)
+        self.assertEqual([mock.call("https://api.github.com" + path, params={"per_page": 100},
+                                   timeout=60, allow_redirects=False)] * 5,
+                         github.session.get.call_args_list)
+
+    def test_persistent_http_500_raises_without_excluding_evidence_or_extra_sleep(self):
+        github = object.__new__(evidence.GitHub)
+        github.session = mock.Mock()
+        response = self.github_response(500, {"message": "Internal Server Error"})
+        github.session.get.return_value = response
+        with mock.patch.object(evidence.time, "sleep") as sleep:
+            with self.assertRaises(requests.HTTPError) as caught:
+                github.get("/repos/a/b/compare/main...branch")
+            self.assertIs(response, caught.exception.response)
+            self.assertEqual(5, github.session.get.call_count)
+            self.assertEqual([mock.call(2), mock.call(4), mock.call(8), mock.call(16)], sleep.call_args_list)
+
+    def test_http_500_and_transport_failures_share_five_attempt_limit(self):
+        github = object.__new__(evidence.GitHub)
+        github.session = mock.Mock()
+        github.session.get.side_effect = [
+            requests.Timeout("timeout"), self.github_response(500, {}),
+            requests.ConnectionError("closed"), self.github_response(500, {}),
+            self.github_response(500, {}),
+        ]
+        with mock.patch.object(evidence.time, "sleep") as sleep:
+            with self.assertRaises(requests.HTTPError):
+                github.get("/repos/a/b")
+            self.assertEqual(5, github.session.get.call_count)
+            self.assertEqual([mock.call(1), mock.call(4), mock.call(4), mock.call(16)], sleep.call_args_list)
+
     def test_transport_errors_retry_boundedly_but_tls_errors_fail_immediately(self):
         github = object.__new__(evidence.GitHub)
         github.session = mock.Mock()
