@@ -55,6 +55,14 @@ class GitHub:
                       f"({attempt + 2}/5) in {delay}s.", flush=True)
                 time.sleep(delay)
                 continue
+            if response.status_code == 500:
+                if attempt == 4:
+                    response.raise_for_status()
+                delay = 2 ** (attempt + 1)
+                print(f"GitHub HTTP 500; retrying request "
+                      f"({attempt + 2}/5) in {delay}s.", flush=True)
+                time.sleep(delay)
+                continue
             if response.status_code in (429, 502, 503, 504) or (
                     response.status_code == 403 and response.headers.get("X-RateLimit-Remaining") == "0"):
                 if attempt == 4:
