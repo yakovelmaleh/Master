@@ -46,6 +46,10 @@ VALIDATION_RESOLUTION_TASK = TASK.parent / "resolve-openai-sufficiency-validatio
 sys.path.insert(0, str(VALIDATION_RESOLUTION_TASK))
 import validation_resolution
 
+COMPLETION_TASK = TASK.parent / "complete-openai-sufficiency"
+sys.path.insert(0, str(COMPLETION_TASK))
+import completion
+
 MODEL_STAGES = ("preflight", "smoke", "validate", "seal", "test", "report")
 INSPECTION_STAGES = ("inspect-storage", "inspect-failure")
 EVALUATION_STAGES = tuple("eval-" + stage for stage in SAFE_EVAL_STAGES)
@@ -53,6 +57,7 @@ STAGES = ("prepare", *INSPECTION_STAGES, *MODEL_STAGES, "diagnose-smoke", "resol
           VALIDATION_INSPECTION_STAGE,
           VALIDATION_DIAGNOSTIC_STAGE,
           validation_resolution.STAGE,
+          *completion.STAGES,
           *EVALUATION_STAGES)
 
 
@@ -143,6 +148,8 @@ def submit(args):
                              if args.stage == VALIDATION_DIAGNOSTIC_STAGE else None)
     resolved_validation = (validation_resolution.queued_review(root, external_path(args.validation_resolution_review))
                            if args.stage == validation_resolution.STAGE else None)
+    completion_review = (completion.queued_review(root, external_path(args.completion_review), args.stage)
+                         if args.stage in completion.STAGES else None)
     directory = job_directory(root, args.stage, args.job_label)
     manifest = directory / "submission.json"
     script = render(args, manifest)
@@ -173,6 +180,7 @@ def submit(args):
             "validation_inspection_approved": args.execute_approved_validation_inspection,
             "validation_diagnostic_approved": args.execute_approved_validation_diagnostic,
             "validation_resolution_approved": args.execute_approved_validation_resolution,
+            "completion_approved": args.execute_approved_completion,
             "storage": str(storage), "run_id": run_id, "source": str(source),
             "study_sha256": digest(current), "launcher_sha256": file_hash(Path(__file__)),
             "script_sha256": file_hash(script_path),
@@ -197,6 +205,8 @@ def submit(args):
             plan["validation_diagnostic_review"] = validation_diagnostic
         if resolved_validation is not None:
             plan["validation_resolution_review"] = resolved_validation
+        if completion_review is not None:
+            plan["completion_review"] = completion_review
         if args.stage == "eval-report":
             plan["validation_report_helper_sha256"] = validation_resolution.implementation_hash()
         # A lost sbatch response must not trigger another submission.
@@ -234,6 +244,8 @@ def run_job(manifest):
         raise ValueError("Missing separate one-shot validation diagnostic approval.")
     if stage == validation_resolution.STAGE and plan.get("validation_resolution_approved") is not True:
         raise ValueError("Missing separate recorded-response validation resolution approval.")
+    if stage in completion.STAGES and plan.get("completion_approved") is not True:
+        raise ValueError("Missing separate completion-stage approval.")
     if stage not in (*MODEL_STAGES, *EVALUATION_STAGES, "inspect-failure") and plan.get("job_label") is not None:
         raise ValueError("Job labels require a reviewed model stage or failure inspection.")
     directory = job_directory(root, stage, plan.get("job_label"))
@@ -281,6 +293,10 @@ def run_job(manifest):
             raise ValueError("Queued validation resolution review or diagnostic changed.")
     if stage == "eval-report" and plan.get("validation_report_helper_sha256") != validation_resolution.implementation_hash():
         raise ValueError("Queued validation report helper changed.")
+    if stage in completion.STAGES:
+        review = plan["completion_review"]
+        if completion.queued_review(root, external_path(review["review_path"]), stage) != review:
+            raise ValueError("Queued completion review or evidence changed.")
     if stage in MODEL_STAGES:
         review = plan["model_review"]
         if model_review(root, stage, review["approval_path"], signature(plan["source"])) != review:
@@ -294,6 +310,29 @@ def run_job(manifest):
     status = {"status": "running", "job_id": job_id, "cloud_access": stage != "prepare"}
     write_json(status_path, status)
     try:
+        if stage in completion.STAGES:
+            subprocess.run([
+                sys.executable, "-u", str(COMPLETION_TASK / "completion.py"), "execute",
+                "--root", str(root), "--review", plan["completion_review"]["review_path"],
+                "--execute-approved-completion",
+            ], check=True)
+            result = read_json(directory / "result.json")
+            approved = read_json(plan["completion_review"]["review_path"])
+            schema = ("sufficiency-session-renewal-result-v1" if stage == "renew-sessions"
+                      else "sufficiency-remaining-preflight-result-v1")
+            if (result.get("schema") != schema or result.get("stage") != stage
+                    or result.get("review_sha256") != digest(approved)
+                    or type(result.get("model_predictions")) is not int or result["model_predictions"] != 0
+                    or result.get("authorizes_continuation") is not False
+                    or type(result.get("storage_requests_used")) is not int
+                    or not 0 <= result["storage_requests_used"] <= approved["storage_request_limit"]
+                    or (stage == "remaining-preflight" and result.get("authorized_scope") != "full")
+                    or (stage == "renew-sessions" and result.get("local_approval_installed") is not False)):
+                raise ValueError("Completion stage did not produce bounded reviewed evidence.")
+            write_json(status_path, {**status, "status": "succeeded", "stage": stage,
+                                    "model_predictions": 0, "authorizes_continuation": False})
+            print("COMPLETION_STAGE_FINISHED; review result before any next job.")
+            return
         if stage == validation_resolution.STAGE:
             subprocess.run([
                 sys.executable, "-u", str(VALIDATION_RESOLUTION_TASK / "validation_resolution.py"), "resolve",
@@ -541,6 +580,8 @@ def main(argv=None):
     parser.add_argument("--execute-approved-validation-diagnostic", action="store_true")
     parser.add_argument("--validation-resolution-review", type=Path, help="Private recorded validation response policy.")
     parser.add_argument("--execute-approved-validation-resolution", action="store_true")
+    parser.add_argument("--completion-review", type=Path, help="Private session-only renewal or remaining-preflight review.")
+    parser.add_argument("--execute-approved-completion", action="store_true")
     parser.add_argument("--approval", type=Path, help="Private model approval, for preflight only.")
     parser.add_argument("--job-label", help="Unique label for a separately reviewed model-stage invocation.")
     parser.add_argument("--execute", type=Path, help=argparse.SUPPRESS)
@@ -548,6 +589,11 @@ def main(argv=None):
     if args.execute:
         run_job(args.execute)
     else:
+        if args.stage in completion.STAGES:
+            if not args.completion_review or (not args.execute_approved_completion and not args.dry_run):
+                parser.error("Completion stage needs its own review and explicit execution consent.")
+        elif args.completion_review or args.execute_approved_completion:
+            parser.error("Completion review/consent is only for completion stages.")
         if args.stage == validation_resolution.STAGE:
             if not args.validation_resolution_review or (
                 not args.execute_approved_validation_resolution and not args.dry_run

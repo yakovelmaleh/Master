@@ -215,6 +215,54 @@ class LauncherTests(unittest.TestCase):
             launcher.run_job(directory / "submission.json")
             annotate.assert_called_once_with(root)
 
+    def test_completion_stages_need_distinct_review_and_never_chain(self):
+        root = self.directory.parent.parent
+        launcher.write_json(root / "study.json", self.study)
+        launcher.write_json(root / "prepared.json", {})
+        for index, stage in enumerate(launcher.completion.STAGES):
+            with self.subTest(stage=stage):
+                path = self.storage / (stage + "-approved.json")
+                approved = {"storage_request_limit": 100 if stage == "renew-sessions" else 1000}
+                launcher.write_json(path, approved)
+                review = {"review_path": str(path), "review_sha256": "fixture", "implementation_sha256": "fixture"}
+                args = [*self.args, "--stage", stage, "--completion-review", str(path)]
+                with patch.object(launcher.subprocess, "check_output") as commands, redirect_stderr(io.StringIO()):
+                    for extra in ([], ["--execute-approved-evaluation"],
+                                  ["--execute-approved-completion", "--job-label", "retry"]):
+                        with self.assertRaises(SystemExit):
+                            launcher.main([*args, *extra])
+                    commands.assert_not_called()
+                job_id = str(906 + index)
+                with patch.object(launcher.completion, "queued_review", return_value=review), patch.object(
+                    launcher.subprocess, "check_output", side_effect=["", job_id]
+                ), redirect_stdout(io.StringIO()):
+                    launcher.main([*args, "--execute-approved-completion"])
+                directory = root / "jobs" / stage
+                def completed(command, check):
+                    self.assertEqual(command[2:4], [str(launcher.COMPLETION_TASK / "completion.py"), "execute"])
+                    schema = ("sufficiency-session-renewal-result-v1" if stage == "renew-sessions"
+                              else "sufficiency-remaining-preflight-result-v1")
+                    launcher.write_json(directory / "result.json", {
+                        "schema": schema, "stage": stage, "review_sha256": launcher.digest(approved),
+                        "model_predictions": 0, "storage_requests_used": 50, "authorizes_continuation": False,
+                        "authorized_scope": "full", "local_approval_installed": False,
+                    })
+                with patch.dict(launcher.os.environ, {"SLURM_JOB_ID": job_id}), patch.object(
+                    launcher.subprocess, "run", side_effect=completed
+                ) as run, redirect_stdout(io.StringIO()):
+                    with patch.object(launcher.completion, "queued_review", return_value={**review, "changed": True}):
+                        with self.assertRaisesRegex(ValueError, "Queued completion"):
+                            launcher.run_job(directory / "submission.json")
+                        run.assert_not_called()
+                    with patch.object(launcher.completion, "queued_review", return_value=review):
+                        launcher.run_job(directory / "submission.json")
+                        with self.assertRaises(FileExistsError):
+                            launcher.run_job(directory / "submission.json")
+                    run.assert_called_once()
+                status = launcher.read_json(directory / "worker-status.json")
+                self.assertEqual(status["model_predictions"], 0)
+                self.assertFalse(status["authorizes_continuation"])
+
     def test_dry_run_and_master_discovery_do_not_submit(self):
         output = io.StringIO()
         with patch.object(launcher.subprocess, "check_output") as calls, redirect_stdout(output):
