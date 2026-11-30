@@ -36,6 +36,51 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual([call.args[0][0] for call in calls.call_args_list], ["squeue", "sbatch"])
         return launcher.read_json(self.manifest)
 
+    def test_pilot_single_sample_has_distinct_consent_and_no_labels_or_chaining(self):
+        root = self.directory.parent.parent
+        launcher.write_json(root / "study.json", self.study)
+        launcher.write_json(root / "prepared.json", {})
+        path = self.storage / "pilot-sample-approved.json"
+        approved = {"fixture": True}
+        launcher.write_json(path, approved)
+        review = {"review_path": str(path), "review_sha256": "fixture", "implementation_sha256": "fixture"}
+        args = [*self.args, "--stage", launcher.pilot_diagnostic.STAGE, "--pilot-sample-review", str(path)]
+        with patch.object(launcher.subprocess, "check_output") as commands, redirect_stderr(io.StringIO()):
+            for extra in ([], ["--execute-approved-pilot-diagnostics"], ["--execute-approved-validation-diagnostic"],
+                          ["--execute-approved-pilot-sample", "--job-label", "replay"]):
+                with self.assertRaises(SystemExit):
+                    launcher.main([*args, *extra])
+            commands.assert_not_called()
+        with patch.object(launcher.pilot_diagnostic, "queued_review", return_value=review), patch.object(
+            launcher.subprocess, "check_output", side_effect=["", "906"]
+        ), redirect_stdout(io.StringIO()):
+            launcher.main([*args, "--execute-approved-pilot-sample"])
+        directory = root / "jobs" / launcher.pilot_diagnostic.STAGE
+        def completed(command, check):
+            self.assertTrue(check)
+            self.assertEqual(command[2:4], [str(launcher.PILOT_SAMPLE_TASK / "pilot_diagnostic.py"), "execute"])
+            self.assertIn("--execute-approved-pilot-sample", command)
+            launcher.write_json(directory / "diagnostic.json", {
+                "schema": "sufficiency-pilot-retry-diagnostic-v1", "stage": launcher.pilot_diagnostic.STAGE,
+                "captured": {"review_sha256": launcher.digest(approved)},
+                "model_requests": 1, "diagnostic_only": True, "pending_retained": True,
+                "study_response_accepted": False, "authorizes_continuation": False, "capacity_expanded": False,
+                "storage_requests_used": 60, "scorable_response": True,
+            })
+        with patch.dict(launcher.os.environ, {"SLURM_JOB_ID": "906"}), patch.object(
+            launcher.subprocess, "run", side_effect=completed
+        ) as run, redirect_stdout(io.StringIO()):
+            with patch.object(launcher.pilot_diagnostic, "queued_review", return_value={**review, "changed": True}):
+                with self.assertRaisesRegex(ValueError, "Queued pilot sample"):
+                    launcher.run_job(directory / "submission.json")
+                run.assert_not_called()
+            with patch.object(launcher.pilot_diagnostic, "queued_review", return_value=review):
+                launcher.run_job(directory / "submission.json")
+                with self.assertRaises(FileExistsError):
+                    launcher.run_job(directory / "submission.json")
+            run.assert_called_once()
+        self.assertFalse(launcher.read_json(directory / "worker-status.json")["capacity_expanded"])
+
     def test_pilot_retry_and_numeric_stages_require_own_review_and_never_chain(self):
         root = self.directory.parent.parent
         launcher.write_json(root / "study.json", self.study)
