@@ -70,7 +70,11 @@ def source_evidence(source):
     for project, level, variant in CELLS:
         key = cell_key(project, level, variant)
         example = demos[key]
-        if example["system"] != sufficiency.system_message(project, example["examples"]):
+        expected = sufficiency.system_message(project, example["examples"])
+        header = expected.partition("\nTRAINING_EXAMPLES_JSON:\n")[0] + "\nTRAINING_EXAMPLES_JSON:\n"
+        # Saved JSON sorts nested feature keys; keep the original prompt bytes.
+        if (not example["system"].startswith(header)
+                or json.loads(example["system"][len(header):]) != example["examples"]):
             raise ValueError("Source demonstration prompt differs.")
         heldout = set()
         parts = {}

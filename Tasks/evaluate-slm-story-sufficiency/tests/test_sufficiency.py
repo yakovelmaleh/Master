@@ -79,7 +79,7 @@ def source_fixture(source, contract):
             value = {"project": project, "question": sufficiency.QUESTION,
                      "original_text": f"Original story {row['row_id']}"}
             if variant == "structured":
-                value["train_fitted_structured_features"] = {"length": 0.25}
+                value["train_fitted_structured_features"] = {"z_length": 0.25, "a_count": 0.5}
             return value
 
         examples = []
@@ -165,6 +165,38 @@ class SourceAndWorkflowTests(unittest.TestCase):
         self.assertTrue(all(len(cells) == 8 for cells in result["lengths"].values()))
         self.assertEqual(before, {str(p): file_hash(p) for p in self.source.rglob("*") if p.is_file()})
         self.assertEqual(self.prepare(), result)
+
+    def test_structured_json_key_order_is_accepted_without_rewriting_prompts(self):
+        examples = read_json(self.source / "demonstrations.json")["entries"]["Jira-5-structured"]
+        self.assertNotEqual(
+            examples["system"], sufficiency.system_message("Jira", examples["examples"]),
+        )
+        self.prepare()
+        study = self.study()
+        backend = FakeBackend("phi", self.cache, self.config, load_model=True)
+        runner.score_cell(self.root, study, "phi", ("Jira", 5, "structured"), "validation", backend)
+        self.assertEqual(FakeBackend.calls[0][1][0]["content"], examples["system"])
+
+    def test_changed_rubric_or_demonstration_contents_are_rejected(self):
+        path = self.source / "demonstrations.json"
+        original = read_json(path)
+        for change in ("rubric", "content"):
+            altered = copy.deepcopy(original)
+            entry = altered["entries"]["Jira-5-structured"]
+            if change == "rubric":
+                entry["system"] = entry["system"].replace("senior software engineer", "junior developer")
+            else:
+                marker = "\nTRAINING_EXAMPLES_JSON:\n"
+                header, _, data = entry["system"].partition(marker)
+                examples = json.loads(data)
+                examples[0]["original_text"] = "Changed story"
+                entry["system"] = header + marker + json.dumps(examples)
+            write_json(path, altered)
+            manifest = read_json(self.source / "prepared.json")
+            manifest["demonstrations_sha256"] = file_hash(path)
+            write_json(self.source / "prepared.json", manifest)
+            with self.assertRaisesRegex(ValueError, "demonstration prompt differs"):
+                self.prepare()
 
     def test_original_instability_prompt_and_missing_cells_rejected(self):
         study = read_json(self.source / "study.json")
