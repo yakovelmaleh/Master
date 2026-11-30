@@ -50,6 +50,10 @@ COMPLETION_TASK = TASK.parent / "complete-openai-sufficiency"
 sys.path.insert(0, str(COMPLETION_TASK))
 import completion
 
+PILOT_DIAGNOSTICS_TASK = TASK.parent / "inspect-openai-sufficiency-pilot-retry"
+sys.path.insert(0, str(PILOT_DIAGNOSTICS_TASK))
+import pilot_failure
+
 MODEL_STAGES = ("preflight", "smoke", "validate", "seal", "test", "report")
 INSPECTION_STAGES = ("inspect-storage", "inspect-failure")
 EVALUATION_STAGES = tuple("eval-" + stage for stage in SAFE_EVAL_STAGES)
@@ -58,6 +62,7 @@ STAGES = ("prepare", *INSPECTION_STAGES, *MODEL_STAGES, "diagnose-smoke", "resol
           VALIDATION_DIAGNOSTIC_STAGE,
           validation_resolution.STAGE,
           *completion.STAGES,
+          *pilot_failure.STAGES,
           *EVALUATION_STAGES)
 
 
@@ -150,6 +155,10 @@ def submit(args):
                            if args.stage == validation_resolution.STAGE else None)
     completion_review = (completion.queued_review(root, external_path(args.completion_review), args.stage)
                          if args.stage in completion.STAGES else None)
+    pilot_diagnostics_review = (
+        pilot_failure.queued_review(root, external_path(args.pilot_diagnostics_review), args.stage, args.job_label)
+        if args.stage in pilot_failure.STAGES else None
+    )
     directory = job_directory(root, args.stage, args.job_label)
     manifest = directory / "submission.json"
     script = render(args, manifest)
@@ -181,6 +190,7 @@ def submit(args):
             "validation_diagnostic_approved": args.execute_approved_validation_diagnostic,
             "validation_resolution_approved": args.execute_approved_validation_resolution,
             "completion_approved": args.execute_approved_completion,
+            "pilot_diagnostics_approved": args.execute_approved_pilot_diagnostics,
             "storage": str(storage), "run_id": run_id, "source": str(source),
             "study_sha256": digest(current), "launcher_sha256": file_hash(Path(__file__)),
             "script_sha256": file_hash(script_path),
@@ -207,6 +217,8 @@ def submit(args):
             plan["validation_resolution_review"] = resolved_validation
         if completion_review is not None:
             plan["completion_review"] = completion_review
+        if pilot_diagnostics_review is not None:
+            plan["pilot_diagnostics_review"] = pilot_diagnostics_review
         if args.stage == "eval-report":
             plan["validation_report_helper_sha256"] = validation_resolution.implementation_hash()
         # A lost sbatch response must not trigger another submission.
@@ -246,7 +258,9 @@ def run_job(manifest):
         raise ValueError("Missing separate recorded-response validation resolution approval.")
     if stage in completion.STAGES and plan.get("completion_approved") is not True:
         raise ValueError("Missing separate completion-stage approval.")
-    if stage not in (*MODEL_STAGES, *EVALUATION_STAGES, "inspect-failure") and plan.get("job_label") is not None:
+    if stage in pilot_failure.STAGES and plan.get("pilot_diagnostics_approved") is not True:
+        raise ValueError("Missing separate pilot diagnostics approval.")
+    if stage not in (*MODEL_STAGES, *EVALUATION_STAGES, pilot_failure.NUMERIC, "inspect-failure") and plan.get("job_label") is not None:
         raise ValueError("Job labels require a reviewed model stage or failure inspection.")
     directory = job_directory(root, stage, plan.get("job_label"))
     if (manifest != directory / "submission.json"
@@ -297,6 +311,10 @@ def run_job(manifest):
         review = plan["completion_review"]
         if completion.queued_review(root, external_path(review["review_path"]), stage) != review:
             raise ValueError("Queued completion review or evidence changed.")
+    if stage in pilot_failure.STAGES:
+        review = plan["pilot_diagnostics_review"]
+        if pilot_failure.queued_review(root, external_path(review["review_path"]), stage, plan.get("job_label")) != review:
+            raise ValueError("Queued pilot diagnostic policy, evidence or helpers changed.")
     if stage in MODEL_STAGES:
         review = plan["model_review"]
         if model_review(root, stage, review["approval_path"], signature(plan["source"])) != review:
@@ -310,6 +328,42 @@ def run_job(manifest):
     status = {"status": "running", "job_id": job_id, "cloud_access": stage != "prepare"}
     write_json(status_path, status)
     try:
+        if stage in pilot_failure.STAGES:
+            subprocess.run([
+                sys.executable, "-u", str(PILOT_DIAGNOSTICS_TASK / "pilot_failure.py"), "execute",
+                "--root", str(root), "--review", plan["pilot_diagnostics_review"]["review_path"],
+                "--execute-approved-pilot-diagnostics",
+            ], check=True)
+            result = read_json(directory / "result.json")
+            approved = read_json(plan["pilot_diagnostics_review"]["review_path"])
+            limit = (approved["storage_request_limit"] if stage == pilot_failure.INSPECT
+                     else approved["evaluation"]["storage_request_limit"])
+            schema = ("sufficiency-pilot-retry-inspection-v1" if stage == pilot_failure.INSPECT
+                      else "sufficiency-numeric-evaluation-result-v1")
+            if (result.get("schema") != schema or result.get("stage") != stage
+                    or result.get("review_sha256") != digest(approved)
+                    or result.get("authorizes_continuation") is not False
+                    or type(result.get("storage_requests_used")) is not int
+                    or not 0 <= result["storage_requests_used"] <= limit):
+                raise ValueError("Pilot diagnostics did not produce bounded reviewed evidence.")
+            if stage == pilot_failure.INSPECT:
+                if (type(result.get("model_calls")) is not int or result["model_calls"] != 0
+                        or result.get("pending_retained") is not True
+                        or result.get("pending_matches_failure") is not True
+                        or result.get("context") != approved["context"]):
+                    raise ValueError("Inspection did not retain the exact failed operation.")
+                details = {"model_calls": 0, "pending_retained": True}
+            else:
+                if (result.get("job_label") != plan["job_label"]
+                        or result.get("numeric_capture_enabled") is not True
+                        or type(result.get("model_requests")) is not int
+                        or not 0 <= result["model_requests"] <= approved["evaluation"]["max_model_requests"]):
+                    raise ValueError("Numeric evaluation exceeded its reviewed scope.")
+                details = {"model_requests": result["model_requests"], "result": result["result"]}
+            write_json(status_path, {**status, "status": "succeeded", "stage": stage,
+                                    "authorizes_continuation": False, **details})
+            print("PILOT_DIAGNOSTICS_FINISHED; no next stage is authorized.")
+            return
         if stage in completion.STAGES:
             subprocess.run([
                 sys.executable, "-u", str(COMPLETION_TASK / "completion.py"), "execute",
@@ -582,6 +636,8 @@ def main(argv=None):
     parser.add_argument("--execute-approved-validation-resolution", action="store_true")
     parser.add_argument("--completion-review", type=Path, help="Private session-only renewal or remaining-preflight review.")
     parser.add_argument("--execute-approved-completion", action="store_true")
+    parser.add_argument("--pilot-diagnostics-review", type=Path, help="Separate failed-pilot inspection or numeric batch review.")
+    parser.add_argument("--execute-approved-pilot-diagnostics", action="store_true")
     parser.add_argument("--approval", type=Path, help="Private model approval, for preflight only.")
     parser.add_argument("--job-label", help="Unique label for a separately reviewed model-stage invocation.")
     parser.add_argument("--execute", type=Path, help=argparse.SUPPRESS)
@@ -589,6 +645,13 @@ def main(argv=None):
     if args.execute:
         run_job(args.execute)
     else:
+        if args.stage in pilot_failure.STAGES:
+            if not args.pilot_diagnostics_review or (not args.execute_approved_pilot_diagnostics and not args.dry_run):
+                parser.error("Pilot diagnostics needs its separate review and explicit consent.")
+            if (args.stage == pilot_failure.NUMERIC) != (args.job_label is not None):
+                parser.error("Only numeric-validate requires a pilot diagnostics job label.")
+        elif args.pilot_diagnostics_review or args.execute_approved_pilot_diagnostics:
+            parser.error("Pilot diagnostics consent cannot authorize another stage.")
         if args.stage in completion.STAGES:
             if not args.completion_review or (not args.execute_approved_completion and not args.dry_run):
                 parser.error("Completion stage needs its own review and explicit execution consent.")
@@ -645,7 +708,7 @@ def main(argv=None):
             if (args.stage == "preflight") != (args.approval is not None):
                 parser.error("Supply --approval for preflight only.")
         elif args.execute_approved_stage or args.approval or (
-            args.job_label is not None and args.stage not in (*EVALUATION_STAGES, "inspect-failure")
+            args.job_label is not None and args.stage not in (*EVALUATION_STAGES, pilot_failure.NUMERIC, "inspect-failure")
         ):
             parser.error("Model-stage flags cannot be used for preparation or storage inspection.")
         if args.stage in INSPECTION_STAGES and not args.execute_approved_inspection and not args.dry_run:
