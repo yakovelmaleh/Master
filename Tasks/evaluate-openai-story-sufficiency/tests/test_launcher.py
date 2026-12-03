@@ -36,6 +36,50 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual([call.args[0][0] for call in calls.call_args_list], ["squeue", "sbatch"])
         return launcher.read_json(self.manifest)
 
+    def test_permission_renewal_has_fresh_consent_and_never_installs_or_continues(self):
+        root = self.directory.parent.parent
+        launcher.write_json(root / "study.json", self.study)
+        launcher.write_json(root / "prepared.json", {})
+        path = self.storage / "permission-renewal-approved.json"
+        approved = {"fixture": True}
+        launcher.write_json(path, approved)
+        review = {"review_path": str(path), "review_sha256": "fixture", "implementation_sha256": "fixture"}
+        args = [*self.args, "--stage", launcher.renew_permissions.STAGE, "--permission-renewal-review", str(path)]
+        with patch.object(launcher.subprocess, "check_output") as commands, redirect_stderr(io.StringIO()):
+            for extra in ([], ["--execute-approved-completion"], ["--execute-approved-pilot-sample"],
+                          ["--execute-approved-permission-renewal", "--job-label", "again"]):
+                with self.assertRaises(SystemExit):
+                    launcher.main([*args, *extra])
+            commands.assert_not_called()
+        with patch.object(launcher.renew_permissions, "queued_review", return_value=review), patch.object(
+            launcher.subprocess, "check_output", side_effect=["", "907"]
+        ), redirect_stdout(io.StringIO()):
+            launcher.main([*args, "--execute-approved-permission-renewal"])
+        directory = root / "jobs" / launcher.renew_permissions.STAGE
+        def completed(command, check):
+            self.assertTrue(check)
+            self.assertEqual(command[2:4], [str(launcher.PERMISSION_RENEWAL_TASK / "renew_permissions.py"), "execute"])
+            self.assertIn("--execute-approved-permission-renewal", command)
+            launcher.write_json(directory / "result.json", {
+                "schema": "sufficiency-pending-permission-renewal-v1", "stage": launcher.renew_permissions.STAGE,
+                "review_sha256": launcher.digest(approved), "model_calls": 0,
+                "pending_retained": True, "study_response_accepted": False,
+                "authorizes_continuation": False, "local_approvals_installed": False, "storage_requests_used": 50,
+            })
+        with patch.dict(launcher.os.environ, {"SLURM_JOB_ID": "907"}), patch.object(
+            launcher.subprocess, "run", side_effect=completed
+        ) as run, redirect_stdout(io.StringIO()):
+            with patch.object(launcher.renew_permissions, "queued_review", return_value={**review, "changed": True}):
+                with self.assertRaisesRegex(ValueError, "Queued permission renewal"):
+                    launcher.run_job(directory / "submission.json")
+                run.assert_not_called()
+            with patch.object(launcher.renew_permissions, "queued_review", return_value=review):
+                launcher.run_job(directory / "submission.json")
+                with self.assertRaises(FileExistsError):
+                    launcher.run_job(directory / "submission.json")
+            run.assert_called_once()
+        self.assertFalse(launcher.read_json(directory / "worker-status.json")["local_approvals_installed"])
+
     def test_pilot_single_sample_has_distinct_consent_and_no_labels_or_chaining(self):
         root = self.directory.parent.parent
         launcher.write_json(root / "study.json", self.study)
