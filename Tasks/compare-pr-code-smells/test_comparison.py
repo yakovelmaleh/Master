@@ -4,8 +4,9 @@ from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+import sys
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import analysis
 import bundles
@@ -153,6 +154,52 @@ class PairProofTests(unittest.TestCase):
         self.assertEqual(value[1]["after"], None)
         self.assertEqual(value[2]["before_language"], "python")
         self.assertEqual(value[2]["after_language"], None)
+
+
+class MissingHistoryTests(unittest.TestCase):
+    def get(self, path, status, message):
+        response = Mock(status_code=status, headers={})
+        response.json.return_value = {"message": message}
+        response.raise_for_status.side_effect = RuntimeError("unexpected HTTP response")
+        github = pairs.GitHub.__new__(pairs.GitHub)
+        github.session = Mock()
+        github.session.get.return_value = response
+        requests = SimpleNamespace(ConnectionError=ConnectionError, Timeout=TimeoutError,
+                                   exceptions=SimpleNamespace(SSLError=type("SSLError", (Exception,), {})))
+        with patch.dict(sys.modules, {"requests": requests}):
+            return github.get(path)
+
+    def test_explicit_missing_requested_commit_is_incomplete(self):
+        for path in ("/repos/owner/repo/commits/" + "a" * 40,
+                     "/repos/owner/repo/compare/" + "b" * 40 + "..." + "a" * 40):
+            with self.subTest(path=path):
+                with self.assertRaisesRegex(Incomplete, "comparison_commit_unavailable"):
+                    self.get(path, 422, "No commit found for SHA: " + "a" * 40)
+
+    def test_other_422_and_unrelated_commit_messages_still_fail(self):
+        for message in ("Validation Failed", "No commit found for SHA: " + "b" * 40):
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(RuntimeError, "unexpected HTTP"):
+                    self.get("/repos/owner/repo/commits/" + "a" * 40, 422, message)
+
+    def test_only_explicit_empty_repository_is_incomplete(self):
+        path = "/repos/owner/repo/commits/" + "a" * 40
+        with self.assertRaisesRegex(Incomplete, "comparison_repository_empty"):
+            self.get(path, 409, "Git Repository is empty.")
+        with self.assertRaisesRegex(RuntimeError, "unexpected HTTP"):
+            self.get(path, 409, "Unexplained conflict")
+
+    def test_missing_commit_preparation_seals_pending_proof(self):
+        selection = {"source_sha256": pairs.source_hash(),
+                     "pairs": {"one": {"metadata_sha256": "metadata", "value": PairProofTests().info()}}}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with patch.object(pairs, "prove", side_effect=Incomplete("comparison_commit_unavailable")):
+                seal = pairs.prepare(root, selection, None)
+            proof = read(root / "pairs/one/proof.json")
+            self.assertEqual(proof["status"], "pending")
+            self.assertEqual(proof["reason"], "comparison_commit_unavailable")
+            self.assertEqual(set(seal["proofs"]), {"one"})
 
 
 class FindingTransitionTests(unittest.TestCase):
