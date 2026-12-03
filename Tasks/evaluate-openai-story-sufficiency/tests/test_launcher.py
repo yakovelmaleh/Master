@@ -90,6 +90,64 @@ class LauncherTests(unittest.TestCase):
                            "--execute-approved-amendment", "--job-label", "one-batch"])
             submit.assert_called_once()
 
+    def test_canonical_activation_requires_distinct_consent_and_no_chaining(self):
+        root = self.directory.parent.parent
+        launcher.write_json(root / "study.json", self.study)
+        launcher.write_json(root / "prepared.json", {})
+        path = self.storage / "canonical-approved.json"
+        approved = {"storage_request_limit": 100}
+        launcher.write_json(path, approved)
+        review = {"review_path": str(path), "review_sha256": launcher.file_hash(path),
+                  "implementation_sha256": "fixture"}
+        args = [*self.args, "--stage", "canonicalize-scoring", "--canonical-review", str(path)]
+        with patch.object(launcher.subprocess, "check_output") as commands, redirect_stderr(io.StringIO()):
+            for extra in ([], ["--execute-approved-amendment"],
+                          ["--execute-approved-canonical", "--job-label", "again"]):
+                with self.assertRaises(SystemExit):
+                    launcher.main([*args, *extra])
+            commands.assert_not_called()
+        with patch.object(launcher.canonical_scoring, "queued_review", return_value=review), patch.object(
+            launcher.subprocess, "check_output", side_effect=["", "910"]
+        ), redirect_stdout(io.StringIO()):
+            launcher.main([*args, "--execute-approved-canonical"])
+        directory = root / "jobs/canonicalize-scoring"
+        def completed(command, check):
+            self.assertEqual(command[2:4], [str(launcher.CANONICAL_TASK / "canonical_scoring.py"), "execute"])
+            self.assertIn("--execute-approved-canonical", command)
+            value = {"schema": "sufficiency-canonical-activation-result-v2", "stage": "canonicalize-scoring",
+                     "review_sha256": launcher.digest(approved), "model_calls": 0,
+                     "authorizes_continuation": False}
+            launcher.write_json(directory / "local-result.json", value)
+            launcher.write_json(directory / "result.json", {**value, "storage_requests_used": 50})
+        with patch.dict(launcher.os.environ, {"SLURM_JOB_ID": "910"}), patch.object(
+            launcher.subprocess, "run", side_effect=completed
+        ) as run, redirect_stdout(io.StringIO()):
+            with patch.object(launcher.canonical_scoring, "queued_review", return_value={**review, "changed": True}):
+                with self.assertRaisesRegex(ValueError, "Queued canonical"):
+                    launcher.run_job(directory / "submission.json")
+                run.assert_not_called()
+            with patch.object(launcher.canonical_scoring, "queued_review", return_value=review):
+                launcher.run_job(directory / "submission.json")
+                with self.assertRaises(FileExistsError):
+                    launcher.run_job(directory / "submission.json")
+            run.assert_called_once()
+        self.assertFalse(launcher.read_json(directory / "worker-status.json")["authorizes_continuation"])
+
+    def test_canonical_jobs_require_review_and_label_and_reject_cross_consent(self):
+        with redirect_stderr(io.StringIO()), patch.object(launcher, "submit") as submit:
+            for stage in launcher.canonical_scoring.runtime.STAGES:
+                for extra in ([], ["--canonical-review", "/private/review"],
+                              ["--canonical-review", "/private/review", "--execute-approved-canonical"]):
+                    with self.assertRaises(SystemExit):
+                        launcher.main(["--stage", stage, *extra])
+                submit.assert_not_called()
+            with self.assertRaises(SystemExit):
+                launcher.main(["--stage", "amended-validate", "--canonical-review", "/private/review",
+                               "--execute-approved-canonical", "--job-label", "one-batch"])
+            launcher.main(["--stage", "canonical-validate", "--canonical-review", "/private/review",
+                           "--execute-approved-canonical", "--job-label", "one-batch"])
+            submit.assert_called_once()
+
     def pilot_resolution_submission(self):
         root = self.directory.parent.parent
         launcher.write_json(root / "study.json", self.study)
