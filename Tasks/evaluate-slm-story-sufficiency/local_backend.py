@@ -53,15 +53,28 @@ class LocalBackend:
             if hasattr(self.model.config, "reference_compile"):
                 self.model.config.reference_compile = False
 
-    def inputs(self, messages):
+    def encoded_messages(self, messages):
         if [m["role"] for m in messages] != ["system", "user"]:
             raise ValueError("Exactly System and User messages are required.")
         rendered = self.tokenizer.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=True, enable_thinking=False,
         )
         tokens = self.tokenizer.encode(rendered, add_special_tokens=False)
-        if not tokens or len(tokens) > self.config["max_input_tokens"]:
-            raise ValueError("Complete chat prompt exceeds input limit; no truncation or dropped rows.")
+        if not tokens:
+            raise ValueError("Complete chat prompt is empty.")
+        return rendered, tokens
+
+    def count(self, messages):
+        return len(self.encoded_messages(messages)[1])
+
+    def inputs(self, messages):
+        rendered, tokens = self.encoded_messages(messages)
+        if len(tokens) > self.config["max_input_tokens"]:
+            raise ValueError(
+                f"{self.name} chat prompt requires {len(tokens)} tokens; "
+                f"input limit is {self.config['max_input_tokens']}. "
+                "Run the tokenizer-only plan stage; no truncation or dropped rows."
+            )
         classes = []
         for label in ("0", "1"):
             completion = self.tokenizer.encode(rendered + label, add_special_tokens=False)

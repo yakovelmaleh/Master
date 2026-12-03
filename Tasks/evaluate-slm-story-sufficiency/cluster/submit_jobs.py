@@ -25,8 +25,8 @@ def render(args, directory):
         raise ValueError("GPU stages require one --model and a site-verified --gres.")
     if args.gres and (not args.gres.startswith("gpu:") or args.gres.split(":")[-1] != "1"):
         raise ValueError("Request exactly one GPU.")
-    if args.stage == "prepare" and not args.source:
-        raise ValueError("Preparation requires --source pointing to prepared OpenAI sufficiency data.")
+    if args.stage in ("plan", "prepare") and not args.source:
+        raise ValueError("Sizing/preparation requires --source pointing to prepared OpenAI sufficiency data.")
     if args.cpus < 1:
         raise ValueError("--cpus must be positive.")
     command = ["python", str(TASK / "run_experiment.py"), args.stage,
@@ -58,7 +58,7 @@ def render(args, directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage", required=True,
-                        choices=("prepare", "profile", "validation", "seal", "test", "report"))
+                        choices=("plan", "prepare", "profile", "validation", "seal", "test", "report"))
     parser.add_argument("--model", choices=("phi", "qwen", "gemma"))
     parser.add_argument("--source", type=Path)
     parser.add_argument("--storage", type=Path, required=True)

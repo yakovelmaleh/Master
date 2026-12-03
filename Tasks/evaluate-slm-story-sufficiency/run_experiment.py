@@ -164,6 +164,51 @@ def signature(source, config, cache):
     }
 
 
+def plan(root, source, cache, config, backend_factory=LocalBackend):
+    path = root / "input-plan.json"
+    if path.exists() or (root / "study.json").exists():
+        raise ValueError("Keep existing plans and studies; use a separate new run ID for sizing.")
+    current = signature(source, config, cache)
+    limit = config["max_input_tokens"]
+    result = {
+        "schema": "slm-sufficiency-input-plan-v1", "complete": False,
+        "study_sha256": digest(current), "input_limit": limit,
+        "model_inference": False, "models": {}, "active": None,
+    }
+    write_json(path, result)
+    for name in config["models"]:
+        summary = {"max_input_tokens": 0, "rows": 0, "over_limit_rows": 0, "cells": {}}
+        result["models"][name] = summary
+        result["active"] = {"model": name}
+        write_json(path, result)
+        backend = backend_factory(name, cache, config)
+        for cell in CELLS:
+            key = cell_key(*cell)
+            summary["cells"][key] = {}
+            for split in ("train", "validation", "test"):
+                result["active"] = {"model": name, "cell": key, "split": split}
+                write_json(path, result)
+                records, _ = partition(source, key, split)
+                counts = [backend.count(record["messages"]) for record in records]
+                entry = {"rows": len(counts), "max_input_tokens": max(counts),
+                         "over_limit_rows": sum(count > limit for count in counts)}
+                summary["cells"][key][split] = entry
+                summary["rows"] += entry["rows"]
+                summary["over_limit_rows"] += entry["over_limit_rows"]
+                summary["max_input_tokens"] = max(summary["max_input_tokens"], max(counts))
+                write_json(path, result)
+                print(json.dumps({"model": name, "cell": key, "split": split, **entry}), flush=True)
+        del backend
+    result.update(complete=True, active=None)
+    write_json(path, result)
+    return {
+        "complete": True, "input_limit": limit, "report": str(path),
+        "models": {name: {k: v for k, v in summary.items() if k != "cells"}
+                   for name, summary in result["models"].items()},
+        "next": "Review measured context requirements; this plan changes no limits or study.",
+    }
+
+
 def prepare(root, source, cache, config, backend_factory=LocalBackend):
     current = signature(source, config, cache)
     if (root / "study.json").exists() and read_json(root / "study.json") != current:
@@ -180,7 +225,10 @@ def prepare(root, source, cache, config, backend_factory=LocalBackend):
             lengths[name][key] = {}
             for split in ("train", "validation", "test"):
                 records, _ = partition(source, key, split)
-                counts = [backend.measure(record["messages"]) for record in records]
+                try:
+                    counts = [backend.measure(record["messages"]) for record in records]
+                except ValueError as error:
+                    raise ValueError(f"{name}/{key}/{split}: {error}") from error
                 lengths[name][key][split] = {"rows": len(counts), "max_input_tokens": max(counts)}
         del backend
     value = {"study_sha256": digest(current), "lengths": lengths}
@@ -347,7 +395,7 @@ def report(root, study):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("prepare", "profile", "validation", "seal", "test", "report"))
+    parser.add_argument("stage", choices=("plan", "prepare", "profile", "validation", "seal", "test", "report"))
     parser.add_argument("--source", type=Path)
     parser.add_argument("--storage", type=Path, required=True)
     parser.add_argument("--cache", type=Path, required=True)
@@ -359,10 +407,11 @@ def main():
     if args.stage in ("profile", "validation", "test") and not args.model:
         parser.error("--model is required for GPU stages.")
     with exclusive_lock(root / ".run.lock"):
-        if args.stage == "prepare":
+        if args.stage in ("plan", "prepare"):
             if not args.source:
-                parser.error("--source is required for preparation.")
-            result = prepare(root, args.source, args.cache, config)
+                parser.error("--source is required for sizing or preparation.")
+            action = plan if args.stage == "plan" else prepare
+            result = action(root, args.source, args.cache, config)
         else:
             study = checked_study(root, config, args.cache)
             if args.stage == "profile":
