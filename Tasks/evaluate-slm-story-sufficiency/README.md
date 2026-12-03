@@ -30,13 +30,35 @@ invented.
 - Each model uses its own native chat template, with thinking disabled where
   supported. There are exactly System and User messages. An unsupported template
   or class-token boundary fails rather than silently merging messages.
-- All prompts must fit **10,240 model-specific tokens**, including the chat
+- All prompts must fit **12,288 model-specific tokens**, including the chat
   template. Preparation measures every split. No additional truncation, shorter
   examples, row dropping or automatic context-limit changes.
 - BF16-capable CUDA, eager attention, NF4 4-bit loading and one GPU.
   Actual generation-model compatibility and GPU memory remain unverified until
   the separate synthetic profile runs. Prior classification profiles do not
   establish this compatibility.
+
+### Reviewed context ceiling
+
+CPU sizing job **25113014** completed all **30,740 prompts per model** under
+`slm-input-plan-01`, including train/validation/test and repeated K/input variants:
+
+| Model | Maximum native prompt tokens | Prompts above the old 10,240 limit |
+| --- | --- | --- |
+| Phi | 9,618 | 0 |
+| Qwen | 10,873 | 20 |
+| Gemma | 11,770 | 42 |
+
+The user explicitly approved raising only the local SLM input ceiling to
+**12,288**, preserving the exact source stories, ten examples, roles, scoring,
+splits and labels. This changes neither the OpenAI input ceiling nor its prompts.
+The checkpoint configurations advertise longer contexts, but actual GPU
+compatibility and memory still require profiling.
+
+Keep the failed `slm-sufficiency-01` study and completed `slm-input-plan-01`
+report unchanged. The configuration change requires a **new study run ID:
+`slm-sufficiency-02`**. Do not edit old manifests or treat sizing as preparation,
+inference or approval of different inputs.
 
 Scoring reads the next-token full-vocabulary log probabilities for `0` and `1`,
 requiring both to be single-token extensions of the exact assistant prefix.
@@ -87,7 +109,7 @@ tokenization may exceed the current limit. It accepts the same `--source`,
 
 ```bash
 bash Tasks/run_cluster_task.sh evaluate-slm-story-sufficiency \
-  --stage plan --run-id slm-input-plan-01 \
+  --stage plan --run-id slm-input-plan-02 \
   --source "$HOME/master-openai/openai-sufficiency-runs/openai-sufficiency-04" \
   --storage "$HOME/master-hf" --cache "$HOME/master-hf/cache" \
   --partition cpu --mem 16G --cpus 2 --time 04:00:00 --dry-run
@@ -95,7 +117,7 @@ bash Tasks/run_cluster_task.sh evaluate-slm-story-sufficiency \
 
 Sizing tokenizes each full native chat prompt **once**, without model loading or
 inference. It measures all three models/cells/splits, including oversized prompts,
-and reports maxima and counts above the **unchanged 10,240-token limit**.
+and reports maxima and counts above the **configured 12,288-token limit**.
 It does not check the binary class-token boundary; preparation, synthetic
 profiling and scoring retain that guard.
 
@@ -111,7 +133,7 @@ The failed `slm-sufficiency-01` study and its logs must remain unchanged.
 
 ```bash
 bash Tasks/run_cluster_task.sh evaluate-slm-story-sufficiency \
-  --stage prepare --run-id slm-sufficiency-01 \
+  --stage prepare --run-id slm-sufficiency-02 \
   --source "$HOME/master-openai/openai-sufficiency-runs/openai-sufficiency-04" \
   --storage "$HOME/master-hf" --cache "$HOME/master-hf/cache" \
   --partition main --dry-run
@@ -123,7 +145,7 @@ Then profile **one model at a time**, waiting for success before the next:
 
 ```bash
 bash Tasks/run_cluster_task.sh evaluate-slm-story-sufficiency \
-  --stage profile --model phi --run-id slm-sufficiency-01 \
+  --stage profile --model phi --run-id slm-sufficiency-02 \
   --storage "$HOME/master-hf" --cache "$HOME/master-hf/cache" \
   --partition YOUR_GPU_PARTITION --gres gpu:YOUR_TYPE:1 --dry-run
 ```
