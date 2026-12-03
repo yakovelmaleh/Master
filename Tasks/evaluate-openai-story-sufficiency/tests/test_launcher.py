@@ -36,6 +36,60 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual([call.args[0][0] for call in calls.call_args_list], ["squeue", "sbatch"])
         return launcher.read_json(self.manifest)
 
+    def test_amendment_stages_require_distinct_consent_and_do_not_chain(self):
+        root = self.directory.parent.parent
+        launcher.write_json(root / "study.json", self.study)
+        launcher.write_json(root / "prepared.json", {})
+        path = self.storage / "amendment-approved.json"
+        approved = {"storage_request_limit": 100}
+        launcher.write_json(path, approved)
+        review = {"review_path": str(path), "review_sha256": launcher.file_hash(path),
+                  "implementation_sha256": "fixture"}
+        args = [*self.args, "--stage", "amend-scoring", "--amendment-review", str(path)]
+        with patch.object(launcher.subprocess, "check_output") as commands, redirect_stderr(io.StringIO()):
+            for extra in ([], ["--execute-approved-pilot-resolution"],
+                          ["--execute-approved-amendment", "--job-label", "again"]):
+                with self.assertRaises(SystemExit):
+                    launcher.main([*args, *extra])
+            commands.assert_not_called()
+        with patch.object(launcher.amend_scoring, "queued_review", return_value=review), patch.object(
+            launcher.subprocess, "check_output", side_effect=["", "909"]
+        ), redirect_stdout(io.StringIO()):
+            launcher.main([*args, "--execute-approved-amendment"])
+        directory = root / "jobs/amend-scoring"
+        def completed(command, check):
+            self.assertEqual(command[2:4], [str(launcher.AMENDMENT_TASK / "amend_scoring.py"), "execute"])
+            self.assertIn("--execute-approved-amendment", command)
+            value = {"schema": "sufficiency-amendment-result-v1", "stage": "amend-scoring",
+                     "review_sha256": launcher.digest(approved), "model_calls": 0,
+                     "authorizes_continuation": False}
+            launcher.write_json(directory / "local-result.json", value)
+            launcher.write_json(directory / "result.json", {**value, "storage_requests_used": 50})
+        with patch.dict(launcher.os.environ, {"SLURM_JOB_ID": "909"}), patch.object(
+            launcher.subprocess, "run", side_effect=completed
+        ) as run, redirect_stdout(io.StringIO()):
+            with patch.object(launcher.amend_scoring, "queued_review", return_value={**review, "changed": True}):
+                with self.assertRaisesRegex(ValueError, "Queued amendment"):
+                    launcher.run_job(directory / "submission.json")
+                run.assert_not_called()
+            with patch.object(launcher.amend_scoring, "queued_review", return_value=review):
+                launcher.run_job(directory / "submission.json")
+                with self.assertRaises(FileExistsError):
+                    launcher.run_job(directory / "submission.json")
+            run.assert_called_once()
+        self.assertFalse(launcher.read_json(directory / "worker-status.json")["authorizes_continuation"])
+
+    def test_amended_batch_requires_label_and_its_own_review(self):
+        with redirect_stderr(io.StringIO()), patch.object(launcher, "submit") as submit:
+            for extra in ([], ["--amendment-review", "/private/review"],
+                          ["--amendment-review", "/private/review", "--execute-approved-amendment"]):
+                with self.assertRaises(SystemExit):
+                    launcher.main(["--stage", "amended-validate", *extra])
+            submit.assert_not_called()
+            launcher.main(["--stage", "amended-validate", "--amendment-review", "/private/review",
+                           "--execute-approved-amendment", "--job-label", "one-batch"])
+            submit.assert_called_once()
+
     def pilot_resolution_submission(self):
         root = self.directory.parent.parent
         launcher.write_json(root / "study.json", self.study)
