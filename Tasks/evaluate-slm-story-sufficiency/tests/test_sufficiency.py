@@ -152,9 +152,11 @@ class SourceAndWorkflowTests(unittest.TestCase):
         return runner.prepare(self.root, self.source, self.cache, self.config, FakeBackend)
 
     def test_sizing_counts_every_oversized_prompt_without_inference_or_limit_changes(self):
+        required = self.config["max_input_tokens"] + 1
+
         class Oversized(FakeBackend):
             def count(self, pair):
-                return 12001
+                return required
 
             def measure(self, pair):
                 raise AssertionError("Sizing must not enforce or change the limit.")
@@ -163,11 +165,11 @@ class SourceAndWorkflowTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             result = runner.plan(self.root, self.source, self.cache, self.config, Oversized)
         self.assertTrue(result["complete"])
-        self.assertEqual(result["input_limit"], 10240)
+        self.assertEqual(result["input_limit"], self.config["max_input_tokens"])
         self.assertEqual(FakeBackend.calls, [])
         self.assertEqual(set(result["models"]), {"phi", "qwen", "gemma"})
         for summary in result["models"].values():
-            self.assertEqual(summary, {"rows": 144, "over_limit_rows": 144, "max_input_tokens": 12001})
+            self.assertEqual(summary, {"rows": 144, "over_limit_rows": 144, "max_input_tokens": required})
         self.assertEqual(before, {str(p): file_hash(p) for p in self.source.rglob("*") if p.is_file()})
         self.assertEqual(self.config, read_json(runner.CONFIG))
         self.assertEqual({p.name for p in self.root.iterdir()}, {"input-plan.json"})

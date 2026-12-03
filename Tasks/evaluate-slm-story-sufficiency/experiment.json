@@ -2,7 +2,7 @@
   "schema": "slm-story-sufficiency-v1",
   "models": ["phi", "qwen", "gemma"],
   "seed": 7,
-  "max_input_tokens": 10240,
+  "max_input_tokens": 12288,
   "dtype": "bfloat16",
   "bootstrap_samples": 2000
 }
