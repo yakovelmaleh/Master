@@ -73,13 +73,13 @@ bash Tasks/run_cluster_task.sh detect-oss-story-smells \
   --stage initialize --parent-repo "$HOME/Master-code-smells-012-pinned" \
   --study "$HOME/master-code-smells/runs/code-smells-012" \
   --analysis "$HOME/master-code-smells/analyses/done-code-20261129-v2" \
-  --output "$HOME/master-code-smells/analyses/oss-860-v2"
+  --output "$HOME/master-code-smells/analyses/oss-860-v3"
 
 bash Tasks/run_cluster_task.sh detect-oss-story-smells \
   --stage process --parent-repo "$HOME/Master-code-smells-012-pinned" \
   --study "$HOME/master-code-smells/runs/code-smells-012" \
   --analysis "$HOME/master-code-smells/analyses/done-code-20261129-v2" \
-  --output "$HOME/master-code-smells/analyses/oss-860-v2" \
+  --output "$HOME/master-code-smells/analyses/oss-860-v3" \
   --tools "$HOME/master-code-smells/tools/oss-860-v1" \
   --storage "$HOME/master-code-smells" \
   --java-profile "$HOME/master-code-smells/profiles/java-community-linux.json" \
