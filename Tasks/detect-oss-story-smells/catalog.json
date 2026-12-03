@@ -1,0 +1,26 @@
+{
+  "schema": "oss-story-smells-v1",
+  "python": {
+    "tool": "pylint",
+    "version": "4.1.5",
+    "rules": {
+      "R0902": {"name": "too-many-instance-attributes", "option": "max-attributes", "threshold": 7},
+      "R0904": {"name": "too-many-public-methods", "option": "max-public-methods", "threshold": 20},
+      "R0911": {"name": "too-many-return-statements", "option": "max-returns", "threshold": 6},
+      "R0912": {"name": "too-many-branches", "option": "max-branches", "threshold": 12},
+      "R0913": {"name": "too-many-arguments", "option": "max-args", "threshold": 5},
+      "R0914": {"name": "too-many-locals", "option": "max-locals", "threshold": 15},
+      "R0915": {"name": "too-many-statements", "option": "max-statements", "threshold": 50},
+      "R0916": {"name": "too-many-boolean-expressions", "option": "max-bool-expr", "threshold": 5}
+    }
+  },
+  "csharp": {
+    "tool": "Microsoft.CodeAnalysis.NetAnalyzers",
+    "rules": {
+      "CA1501": {"name": "excessive-inheritance", "threshold": 5},
+      "CA1502": {"name": "excessive-cyclomatic-complexity", "threshold": 25},
+      "CA1505": {"name": "low-maintainability-index", "threshold": 10},
+      "CA1506": {"name": "excessive-coupling", "type_threshold": 95, "other_threshold": 40}
+    }
+  }
+}
