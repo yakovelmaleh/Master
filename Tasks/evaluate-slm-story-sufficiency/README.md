@@ -79,6 +79,36 @@ Use actual persistent storage paths and site-verified partition/GRES values.
 All stages must use the same source, cache, storage and run ID. `--source` is
 only needed for preparation; subsequent stages verify the frozen source again.
 
+### Tokenizer-only sizing
+
+Run `--stage plan` with a **separate new run ID** before preparation if model
+tokenization may exceed the current limit. It accepts the same `--source`,
+`--storage`, `--cache` and CPU flags as preparation:
+
+```bash
+bash Tasks/run_cluster_task.sh evaluate-slm-story-sufficiency \
+  --stage plan --run-id slm-input-plan-01 \
+  --source "$HOME/master-openai/openai-sufficiency-runs/openai-sufficiency-04" \
+  --storage "$HOME/master-hf" --cache "$HOME/master-hf/cache" \
+  --partition cpu --mem 16G --cpus 2 --time 04:00:00 --dry-run
+```
+
+Sizing tokenizes each full native chat prompt **once**, without model loading or
+inference. It measures all three models/cells/splits, including oversized prompts,
+and reports maxima and counts above the **unchanged 10,240-token limit**.
+It does not check the binary class-token boundary; preparation, synthetic
+profiling and scoring retain that guard.
+
+Progress is flushed after each cell/split and saved atomically to
+`<storage>/slm-sufficiency-runs/<run-id>/input-plan.json`. An interrupted/failed
+plan stays explicitly incomplete with its active model/cell/split; existing
+plans and studies are never overwritten. There is no `study.json`,
+`prepared.json`, seal, model inference, context-limit approval or truncation.
+Review the measured sizes before proposing any configuration change.
+The failed `slm-sufficiency-01` study and its logs must remain unchanged.
+
+### Preparation and evaluation
+
 ```bash
 bash Tasks/run_cluster_task.sh evaluate-slm-story-sufficiency \
   --stage prepare --run-id slm-sufficiency-01 \

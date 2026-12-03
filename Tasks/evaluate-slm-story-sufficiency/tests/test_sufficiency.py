@@ -1,8 +1,9 @@
 import argparse
 import copy
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stdout
 import hashlib
 import importlib.util
+import io
 import json
 import math
 from pathlib import Path
@@ -149,6 +150,44 @@ class SourceAndWorkflowTests(unittest.TestCase):
 
     def prepare(self):
         return runner.prepare(self.root, self.source, self.cache, self.config, FakeBackend)
+
+    def test_sizing_counts_every_oversized_prompt_without_inference_or_limit_changes(self):
+        class Oversized(FakeBackend):
+            def count(self, pair):
+                return 12001
+
+            def measure(self, pair):
+                raise AssertionError("Sizing must not enforce or change the limit.")
+
+        before = {str(p): file_hash(p) for p in self.source.rglob("*") if p.is_file()}
+        with redirect_stdout(io.StringIO()):
+            result = runner.plan(self.root, self.source, self.cache, self.config, Oversized)
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["input_limit"], 10240)
+        self.assertEqual(FakeBackend.calls, [])
+        self.assertEqual(set(result["models"]), {"phi", "qwen", "gemma"})
+        for summary in result["models"].values():
+            self.assertEqual(summary, {"rows": 144, "over_limit_rows": 144, "max_input_tokens": 12001})
+        self.assertEqual(before, {str(p): file_hash(p) for p in self.source.rglob("*") if p.is_file()})
+        self.assertEqual(self.config, read_json(runner.CONFIG))
+        self.assertEqual({p.name for p in self.root.iterdir()}, {"input-plan.json"})
+
+    def test_failed_sizing_stays_incomplete_and_never_overwrites_evidence(self):
+        class Unsupported(FakeBackend):
+            def count(self, pair):
+                raise ValueError("Unsupported chat template")
+
+        with self.assertRaisesRegex(ValueError, "Unsupported chat"):
+            runner.plan(self.root, self.source, self.cache, self.config, Unsupported)
+        path = self.root / "input-plan.json"
+        result = read_json(path)
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["active"], {"model": "phi", "cell": "Jira-5-text", "split": "train"})
+        before = file_hash(path)
+        with self.assertRaisesRegex(ValueError, "Keep existing"):
+            runner.plan(self.root, self.source, self.cache, self.config, Unsupported)
+        self.assertEqual(file_hash(path), before)
+        self.assertFalse((self.root / "prepared.json").exists())
 
     def study(self):
         return runner.checked_study(self.root, self.config, self.cache)
@@ -364,6 +403,7 @@ class Tokenizer:
 class BackendTests(unittest.TestCase):
     def backend(self, limit=10240):
         backend = LocalBackend.__new__(LocalBackend)
+        backend.name = "phi"
         backend.tokenizer = Tokenizer()
         backend.config = {"max_input_tokens": limit}
         return backend
@@ -388,8 +428,10 @@ class BackendTests(unittest.TestCase):
         self.assertTrue(backend.tokenizer.options["add_generation_prompt"])
         with self.assertRaisesRegex(ValueError, "System and User"):
             backend.inputs(pair + [{"role": "assistant", "content": "1"}])
-        with self.assertRaisesRegex(ValueError, "input limit"):
-            self.backend(limit=1).inputs(pair)
+        limited = self.backend(limit=1)
+        self.assertEqual(limited.count(pair), len(tokens))
+        with self.assertRaisesRegex(ValueError, rf"phi chat prompt requires {len(tokens)} tokens; input limit is 1"):
+            limited.inputs(pair)
         original = backend.tokenizer.encode
         backend.tokenizer.encode = lambda text, **kw: (
             original(text) + [999] if text.endswith("1") else original(text)
@@ -471,6 +513,9 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("HF_HUB_OFFLINE=1", text)
         self.assertIn("--mail-type=ALL", text)
         self.assertEqual(text.count("run_experiment.py"), 1)
+        plan = launcher.render(self.args(stage="plan"), Path("/tmp/plan-job"))
+        self.assertNotIn("#SBATCH --gres", plan)
+        self.assertIn("run_experiment.py plan", plan)
         gpu = launcher.render(self.args(stage="test", model="phi", gres="gpu:a100:1"), Path("/tmp/job"))
         self.assertIn("#SBATCH --gres=gpu:a100:1", gpu)
         self.assertIn("--model phi", gpu)
