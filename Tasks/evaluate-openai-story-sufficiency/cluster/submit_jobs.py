@@ -62,6 +62,10 @@ PERMISSION_RENEWAL_TASK = TASK.parent / "renew-openai-sufficiency-permissions"
 sys.path.insert(0, str(PERMISSION_RENEWAL_TASK))
 import renew_permissions
 
+PILOT_RESOLUTION_TASK = TASK.parent / "resolve-openai-sufficiency-pilot-retry"
+sys.path.insert(0, str(PILOT_RESOLUTION_TASK))
+import pilot_resolution
+
 MODEL_STAGES = ("preflight", "smoke", "validate", "seal", "test", "report")
 INSPECTION_STAGES = ("inspect-storage", "inspect-failure")
 EVALUATION_STAGES = tuple("eval-" + stage for stage in SAFE_EVAL_STAGES)
@@ -73,6 +77,7 @@ STAGES = ("prepare", *INSPECTION_STAGES, *MODEL_STAGES, "diagnose-smoke", "resol
           *pilot_failure.STAGES,
           pilot_diagnostic.STAGE,
           renew_permissions.STAGE,
+          pilot_resolution.STAGE,
           *EVALUATION_STAGES)
 
 
@@ -177,6 +182,10 @@ def submit(args):
         renew_permissions.queued_review(root, external_path(args.permission_renewal_review))
         if args.stage == renew_permissions.STAGE else None
     )
+    pilot_resolution_review = (
+        pilot_resolution.queued_review(root, external_path(args.pilot_resolution_review))
+        if args.stage == pilot_resolution.STAGE else None
+    )
     directory = job_directory(root, args.stage, args.job_label)
     manifest = directory / "submission.json"
     script = render(args, manifest)
@@ -211,6 +220,7 @@ def submit(args):
             "pilot_diagnostics_approved": args.execute_approved_pilot_diagnostics,
             "pilot_sample_approved": args.execute_approved_pilot_sample,
             "permission_renewal_approved": args.execute_approved_permission_renewal,
+            "pilot_resolution_approved": args.execute_approved_pilot_resolution,
             "storage": str(storage), "run_id": run_id, "source": str(source),
             "study_sha256": digest(current), "launcher_sha256": file_hash(Path(__file__)),
             "script_sha256": file_hash(script_path),
@@ -243,8 +253,11 @@ def submit(args):
             plan["pilot_sample_review"] = pilot_sample_review
         if permission_renewal_review is not None:
             plan["permission_renewal_review"] = permission_renewal_review
+        if pilot_resolution_review is not None:
+            plan["pilot_resolution_review"] = pilot_resolution_review
         if args.stage == "eval-report":
             plan["validation_report_helper_sha256"] = validation_resolution.implementation_hash()
+            plan["pilot_report_helper_sha256"] = pilot_resolution.implementation_hash()
         # A lost sbatch response must not trigger another submission.
         exclusive_json(manifest, plan)
         job_id = subprocess.check_output(
@@ -288,6 +301,8 @@ def run_job(manifest):
         raise ValueError("Missing separate one-sample pilot approval.")
     if stage == renew_permissions.STAGE and plan.get("permission_renewal_approved") is not True:
         raise ValueError("Missing separate expired-permission renewal approval.")
+    if stage == pilot_resolution.STAGE and plan.get("pilot_resolution_approved") is not True:
+        raise ValueError("Missing separate renewed-pilot resolution approval.")
     if stage not in (*MODEL_STAGES, *EVALUATION_STAGES, pilot_failure.NUMERIC, "inspect-failure") and plan.get("job_label") is not None:
         raise ValueError("Job labels require a reviewed model stage or failure inspection.")
     directory = job_directory(root, stage, plan.get("job_label"))
@@ -335,6 +350,8 @@ def run_job(manifest):
             raise ValueError("Queued validation resolution review or diagnostic changed.")
     if stage == "eval-report" and plan.get("validation_report_helper_sha256") != validation_resolution.implementation_hash():
         raise ValueError("Queued validation report helper changed.")
+    if stage == "eval-report" and plan.get("pilot_report_helper_sha256") != pilot_resolution.implementation_hash():
+        raise ValueError("Queued pilot report helper changed.")
     if stage in completion.STAGES:
         review = plan["completion_review"]
         if completion.queued_review(root, external_path(review["review_path"]), stage) != review:
@@ -351,6 +368,10 @@ def run_job(manifest):
         review = plan["permission_renewal_review"]
         if renew_permissions.queued_review(root, external_path(review["review_path"])) != review:
             raise ValueError("Queued permission renewal review or historical evidence changed.")
+    if stage == pilot_resolution.STAGE:
+        review = plan["pilot_resolution_review"]
+        if pilot_resolution.queued_review(root, external_path(review["review_path"])) != review:
+            raise ValueError("Queued pilot resolution review or renewal evidence changed.")
     if stage in MODEL_STAGES:
         review = plan["model_review"]
         if model_review(root, stage, review["approval_path"], signature(plan["source"])) != review:
@@ -364,6 +385,34 @@ def run_job(manifest):
     status = {"status": "running", "job_id": job_id, "cloud_access": stage != "prepare"}
     write_json(status_path, status)
     try:
+        if stage == pilot_resolution.STAGE:
+            subprocess.run([
+                sys.executable, "-u", str(PILOT_RESOLUTION_TASK / "pilot_resolution.py"), "resolve",
+                "--root", str(root), "--review", plan["pilot_resolution_review"]["review_path"],
+                "--execute-approved-pilot-resolution",
+            ], check=True)
+            result = read_json(directory / "resolution.json")
+            approved = read_json(plan["pilot_resolution_review"]["review_path"])
+            if (result.get("schema") != "sufficiency-renewed-pilot-resolution-v1"
+                    or result.get("stage") != stage or result.get("review_sha256") != digest(approved)
+                    or result.get("captured") != approved["captured"]
+                    or result.get("diagnostic_sha256") != approved["diagnostic_sha256"]
+                    or result.get("accounting") != approved["accounting"]
+                    or result.get("resolved") is not True or result.get("breached") is not False
+                    or result.get("pending_retained") is not False
+                    or result.get("study_response_accepted") is not True
+                    or result.get("authorizes_continuation") is not False
+                    or type(result.get("model_calls")) is not int or result["model_calls"] != 0
+                    or type(result.get("storage_requests_used")) is not int
+                    or not 0 <= result["storage_requests_used"] <= 100
+                    or {k: v for k, v in result.items() if k != "storage_requests_used"}
+                    != read_json(directory / "local-resolution.json")):
+                raise ValueError("Pilot resolution did not produce confirmed bounded acceptance evidence.")
+            write_json(status_path, {**status, "status": "succeeded", "stage": stage, "resolved": True,
+                                    "model_calls": 0, "pending_retained": False, "study_response_accepted": True,
+                                    "authorizes_continuation": False, "full_scope_check": result["full_scope_check"]})
+            print("PILOT_RESOLUTION_COMPLETE; continuation requires separate approval.")
+            return
         if stage == renew_permissions.STAGE:
             subprocess.run([
                 sys.executable, "-u", str(PERMISSION_RENEWAL_TASK / "renew_permissions.py"), "execute",
@@ -557,6 +606,7 @@ def run_job(manifest):
                 raise ValueError("Evaluation did not produce bounded stage evidence.")
             if stage == "eval-report":
                 validation_resolution.annotate_report(root)
+                pilot_resolution.annotate_report(root)
             write_json(status_path, {**status, "status": "succeeded", "stage": stage[5:],
                                     "result": result["result"], "model_requests": result["model_requests"],
                                     "authorizes_next_job": False})
@@ -726,6 +776,8 @@ def main(argv=None):
     parser.add_argument("--execute-approved-pilot-sample", action="store_true")
     parser.add_argument("--permission-renewal-review", type=Path, help="Fresh pending-preserving permission renewal review.")
     parser.add_argument("--execute-approved-permission-renewal", action="store_true")
+    parser.add_argument("--pilot-resolution-review", type=Path, help="Recorded pilot diagnostic resolution review.")
+    parser.add_argument("--execute-approved-pilot-resolution", action="store_true")
     parser.add_argument("--approval", type=Path, help="Private model approval, for preflight only.")
     parser.add_argument("--job-label", help="Unique label for a separately reviewed model-stage invocation.")
     parser.add_argument("--execute", type=Path, help=argparse.SUPPRESS)
@@ -733,6 +785,11 @@ def main(argv=None):
     if args.execute:
         run_job(args.execute)
     else:
+        if args.stage == pilot_resolution.STAGE:
+            if not args.pilot_resolution_review or (not args.execute_approved_pilot_resolution and not args.dry_run):
+                parser.error("Pilot resolution needs its own review and explicit consent.")
+        elif args.pilot_resolution_review or args.execute_approved_pilot_resolution:
+            parser.error("Pilot resolution review/consent is only for resolve-pilot-retry.")
         if args.stage == renew_permissions.STAGE:
             if not args.permission_renewal_review or (not args.execute_approved_permission_renewal and not args.dry_run):
                 parser.error("Permission renewal needs its own fresh review and explicit consent.")
