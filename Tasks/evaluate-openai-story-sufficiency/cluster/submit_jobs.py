@@ -66,6 +66,10 @@ PILOT_RESOLUTION_TASK = TASK.parent / "resolve-openai-sufficiency-pilot-retry"
 sys.path.insert(0, str(PILOT_RESOLUTION_TASK))
 import pilot_resolution
 
+AMENDMENT_TASK = TASK.parent / "amend-openai-sufficiency-scoring"
+sys.path.insert(0, str(AMENDMENT_TASK))
+import amend_scoring
+
 MODEL_STAGES = ("preflight", "smoke", "validate", "seal", "test", "report")
 INSPECTION_STAGES = ("inspect-storage", "inspect-failure")
 EVALUATION_STAGES = tuple("eval-" + stage for stage in SAFE_EVAL_STAGES)
@@ -78,6 +82,7 @@ STAGES = ("prepare", *INSPECTION_STAGES, *MODEL_STAGES, "diagnose-smoke", "resol
           pilot_diagnostic.STAGE,
           renew_permissions.STAGE,
           pilot_resolution.STAGE,
+          *amend_scoring.STAGES,
           *EVALUATION_STAGES)
 
 
@@ -186,6 +191,10 @@ def submit(args):
         pilot_resolution.queued_review(root, external_path(args.pilot_resolution_review))
         if args.stage == pilot_resolution.STAGE else None
     )
+    amendment_review = (
+        amend_scoring.queued_review(root, external_path(args.amendment_review), args.stage, args.job_label)
+        if args.stage in amend_scoring.STAGES else None
+    )
     directory = job_directory(root, args.stage, args.job_label)
     manifest = directory / "submission.json"
     script = render(args, manifest)
@@ -221,6 +230,7 @@ def submit(args):
             "pilot_sample_approved": args.execute_approved_pilot_sample,
             "permission_renewal_approved": args.execute_approved_permission_renewal,
             "pilot_resolution_approved": args.execute_approved_pilot_resolution,
+            "amendment_approved": args.execute_approved_amendment,
             "storage": str(storage), "run_id": run_id, "source": str(source),
             "study_sha256": digest(current), "launcher_sha256": file_hash(Path(__file__)),
             "script_sha256": file_hash(script_path),
@@ -255,6 +265,8 @@ def submit(args):
             plan["permission_renewal_review"] = permission_renewal_review
         if pilot_resolution_review is not None:
             plan["pilot_resolution_review"] = pilot_resolution_review
+        if amendment_review is not None:
+            plan["amendment_review"] = amendment_review
         if args.stage == "eval-report":
             plan["validation_report_helper_sha256"] = validation_resolution.implementation_hash()
             plan["pilot_report_helper_sha256"] = pilot_resolution.implementation_hash()
@@ -303,7 +315,9 @@ def run_job(manifest):
         raise ValueError("Missing separate expired-permission renewal approval.")
     if stage == pilot_resolution.STAGE and plan.get("pilot_resolution_approved") is not True:
         raise ValueError("Missing separate renewed-pilot resolution approval.")
-    if stage not in (*MODEL_STAGES, *EVALUATION_STAGES, pilot_failure.NUMERIC, "inspect-failure") and plan.get("job_label") is not None:
+    if stage in amend_scoring.STAGES and plan.get("amendment_approved") is not True:
+        raise ValueError("Missing separate amendment-stage approval.")
+    if stage not in (*MODEL_STAGES, *EVALUATION_STAGES, *amend_scoring.runtime.STAGES, pilot_failure.NUMERIC, "inspect-failure") and plan.get("job_label") is not None:
         raise ValueError("Job labels require a reviewed model stage or failure inspection.")
     directory = job_directory(root, stage, plan.get("job_label"))
     if (manifest != directory / "submission.json"
@@ -372,6 +386,10 @@ def run_job(manifest):
         review = plan["pilot_resolution_review"]
         if pilot_resolution.queued_review(root, external_path(review["review_path"])) != review:
             raise ValueError("Queued pilot resolution review or renewal evidence changed.")
+    if stage in amend_scoring.STAGES:
+        review = plan["amendment_review"]
+        if amend_scoring.queued_review(root, external_path(review["review_path"]), stage, plan.get("job_label")) != review:
+            raise ValueError("Queued amendment review, policy or evidence changed.")
     if stage in MODEL_STAGES:
         review = plan["model_review"]
         if model_review(root, stage, review["approval_path"], signature(plan["source"])) != review:
@@ -385,6 +403,30 @@ def run_job(manifest):
     status = {"status": "running", "job_id": job_id, "cloud_access": stage != "prepare"}
     write_json(status_path, status)
     try:
+        if stage in amend_scoring.STAGES:
+            subprocess.run([
+                sys.executable, "-u", str(AMENDMENT_TASK / "amend_scoring.py"), "execute",
+                "--root", str(root), "--review", plan["amendment_review"]["review_path"],
+                "--execute-approved-amendment",
+            ], check=True)
+            result = read_json(directory / "result.json")
+            approved = read_json(plan["amendment_review"]["review_path"])
+            activation = stage == amend_scoring.amendment.STAGE
+            schema = "sufficiency-amendment-result-v1" if activation else "sufficiency-amended-job-result-v1"
+            count = result.get("model_calls" if activation else "model_requests")
+            limit = 0 if activation else approved["max_model_requests"]
+            if (result.get("stage") != stage or result.get("review_sha256") != digest(approved)
+                    or result.get("schema") != schema or type(count) is not int or not 0 <= count <= limit
+                    or result.get("authorizes_continuation") is not False
+                    or type(result.get("storage_requests_used")) is not int
+                    or not 0 <= result["storage_requests_used"] <= approved["storage_request_limit"]
+                    or {k: v for k, v in result.items() if k != "storage_requests_used"}
+                    != read_json(directory / "local-result.json")):
+                raise ValueError("Amendment stage lacks confirmed bounded result evidence.")
+            write_json(status_path, {**status, "status": "succeeded", "stage": stage,
+                                    "authorizes_continuation": False})
+            print("AMENDMENT_STAGE_COMPLETE; no subsequent stage authorized or submitted.")
+            return
         if stage == pilot_resolution.STAGE:
             subprocess.run([
                 sys.executable, "-u", str(PILOT_RESOLUTION_TASK / "pilot_resolution.py"), "resolve",
@@ -778,6 +820,8 @@ def main(argv=None):
     parser.add_argument("--execute-approved-permission-renewal", action="store_true")
     parser.add_argument("--pilot-resolution-review", type=Path, help="Recorded pilot diagnostic resolution review.")
     parser.add_argument("--execute-approved-pilot-resolution", action="store_true")
+    parser.add_argument("--amendment-review", type=Path, help="Separate experimental amendment or amended-stage review.")
+    parser.add_argument("--execute-approved-amendment", action="store_true")
     parser.add_argument("--approval", type=Path, help="Private model approval, for preflight only.")
     parser.add_argument("--job-label", help="Unique label for a separately reviewed model-stage invocation.")
     parser.add_argument("--execute", type=Path, help=argparse.SUPPRESS)
@@ -785,6 +829,13 @@ def main(argv=None):
     if args.execute:
         run_job(args.execute)
     else:
+        if args.stage in amend_scoring.STAGES:
+            if not args.amendment_review or (not args.execute_approved_amendment and not args.dry_run):
+                parser.error("Amendment stage needs its own fresh review and consent.")
+            if (args.stage in amend_scoring.runtime.STAGES) != (args.job_label is not None):
+                parser.error("Only amended scientific stages require a job label.")
+        elif args.amendment_review or args.execute_approved_amendment:
+            parser.error("Amendment consent cannot authorize a different stage.")
         if args.stage == pilot_resolution.STAGE:
             if not args.pilot_resolution_review or (not args.execute_approved_pilot_resolution and not args.dry_run):
                 parser.error("Pilot resolution needs its own review and explicit consent.")
@@ -863,7 +914,7 @@ def main(argv=None):
             if (args.stage == "preflight") != (args.approval is not None):
                 parser.error("Supply --approval for preflight only.")
         elif args.execute_approved_stage or args.approval or (
-            args.job_label is not None and args.stage not in (*EVALUATION_STAGES, pilot_failure.NUMERIC, "inspect-failure")
+            args.job_label is not None and args.stage not in (*EVALUATION_STAGES, *amend_scoring.runtime.STAGES, pilot_failure.NUMERIC, "inspect-failure")
         ):
             parser.error("Model-stage flags cannot be used for preparation or storage inspection.")
         if args.stage in INSPECTION_STAGES and not args.execute_approved_inspection and not args.dry_run:
