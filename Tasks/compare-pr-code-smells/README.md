@@ -146,6 +146,9 @@ Java entity-level predicates are not counts of every underlying literal.
 File changes between different/unsupported language scopes remain incomplete;
 they do not manufacture absence on the unanalysed side.
 
+Explicit GitHub missing-commit responses (HTTP 422 naming a requested SHA) and
+empty-repository responses (HTTP 409) become pending proofs, not clean labels
+or whole-job failures. Other validation/conflict responses still fail visibly.
 API-truncated/mismatching diffs, unsupported historical syntax, unresolved
 ancestry/references, suppressions, missing submodules and native coverage gaps
 can still prevent a complete comparison. The safe-link change does not promise
@@ -155,7 +158,7 @@ The original after-only run and its cancelled-job checkpoints remain untouched.
 
 ## Acceptance evidence
 
-The focused offline suite covers 26 cases; the 13 existing after-only
+The focused offline suite covers 30 cases; the 13 existing after-only
 regressions also pass. Allocated native qualification exercises all eight
 Python and four C# rules, Java finding introduction, equal-count replacement,
 renames, line shifts and suppression controls.

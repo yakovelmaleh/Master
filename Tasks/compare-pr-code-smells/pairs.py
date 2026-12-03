@@ -133,6 +133,15 @@ class GitHub:
                 continue
             if response.status_code in (404, 410):
                 raise Incomplete("comparison_history_unavailable")
+            if response.status_code == 409 and response.json().get("message") == "Git Repository is empty.":
+                raise Incomplete("comparison_repository_empty")
+            if response.status_code == 422:
+                reference = re.fullmatch(
+                    r"/repos/[\w.-]+/[\w.-]+/(?:commits/([a-f0-9]{40})|"
+                    r"compare/([a-f0-9]{40})\.\.\.([a-f0-9]{40}))", path)
+                if reference and response.json().get("message") in {
+                        "No commit found for SHA: " + sha for sha in reference.groups() if sha}:
+                    raise Incomplete("comparison_commit_unavailable")
             response.raise_for_status()
             if response.status_code != 200:
                 raise Incomplete("comparison_repository_redirect")
