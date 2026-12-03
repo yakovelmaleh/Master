@@ -36,6 +36,70 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual([call.args[0][0] for call in calls.call_args_list], ["squeue", "sbatch"])
         return launcher.read_json(self.manifest)
 
+    def pilot_resolution_submission(self):
+        root = self.directory.parent.parent
+        launcher.write_json(root / "study.json", self.study)
+        launcher.write_json(root / "prepared.json", {})
+        path = self.storage / "pilot-resolution-approved.json"
+        approved = {"captured": {"attempt": 2}, "diagnostic_sha256": "diagnostic", "accounting": {"retained": True}}
+        launcher.write_json(path, approved)
+        review = {"review_path": str(path), "review_sha256": launcher.file_hash(path), "implementation_sha256": "fixture"}
+        args = [*self.args, "--stage", launcher.pilot_resolution.STAGE, "--pilot-resolution-review", str(path)]
+        with patch.object(launcher.subprocess, "check_output") as commands, redirect_stderr(io.StringIO()):
+            for extra in ([], ["--execute-approved-permission-renewal"], ["--execute-approved-validation-resolution"],
+                          ["--execute-approved-pilot-resolution", "--job-label", "again"]):
+                with self.assertRaises(SystemExit):
+                    launcher.main([*args, *extra])
+            commands.assert_not_called()
+        with patch.object(launcher.pilot_resolution, "queued_review", return_value=review), patch.object(
+            launcher.subprocess, "check_output", side_effect=["", "908"]
+        ), redirect_stdout(io.StringIO()):
+            launcher.main([*args, "--execute-approved-pilot-resolution"])
+        return root / "jobs" / launcher.pilot_resolution.STAGE, approved, review
+
+    def test_pilot_resolution_has_distinct_consent_snapshot_binding_and_no_chaining(self):
+        directory, approved, review = self.pilot_resolution_submission()
+        def completed(command, check):
+            self.assertTrue(check)
+            self.assertEqual(command[2:4], [str(launcher.PILOT_RESOLUTION_TASK / "pilot_resolution.py"), "resolve"])
+            self.assertIn("--execute-approved-pilot-resolution", command)
+            result = {
+                **approved, "schema": "sufficiency-renewed-pilot-resolution-v1", "stage": launcher.pilot_resolution.STAGE,
+                "review_sha256": launcher.digest(approved), "model_calls": 0, "resolved": True, "breached": False,
+                "pending_retained": False, "study_response_accepted": True,
+                "authorizes_continuation": False, "full_scope_check": {},
+            }
+            launcher.write_json(directory / "local-resolution.json", result)
+            launcher.write_json(directory / "resolution.json", {**result, "storage_requests_used": 50})
+        with patch.dict(launcher.os.environ, {"SLURM_JOB_ID": "908"}), patch.object(
+            launcher.subprocess, "run", side_effect=completed
+        ) as run, redirect_stdout(io.StringIO()):
+            with patch.object(launcher.pilot_resolution, "queued_review", return_value={**review, "changed": True}):
+                with self.assertRaisesRegex(ValueError, "Queued pilot resolution"):
+                    launcher.run_job(directory / "submission.json")
+                run.assert_not_called()
+            with patch.object(launcher.pilot_resolution, "queued_review", return_value=review):
+                launcher.run_job(directory / "submission.json")
+                with self.assertRaises(FileExistsError):
+                    launcher.run_job(directory / "submission.json")
+            run.assert_called_once()
+        self.assertFalse(launcher.read_json(directory / "worker-status.json")["authorizes_continuation"])
+
+    def test_pilot_resolution_rejects_unconfirmed_result_without_continuation(self):
+        directory, approved, review = self.pilot_resolution_submission()
+        def malformed(*args, **kwargs):
+            launcher.write_json(directory / "resolution.json", {
+                "schema": "sufficiency-renewed-pilot-resolution-v1", "stage": launcher.pilot_resolution.STAGE,
+                "review_sha256": launcher.digest(approved), "model_calls": 1,
+            })
+        with patch.dict(launcher.os.environ, {"SLURM_JOB_ID": "908"}), patch.object(
+            launcher.pilot_resolution, "queued_review", return_value=review
+        ), patch.object(launcher.subprocess, "run", side_effect=malformed) as run:
+            with self.assertRaisesRegex(ValueError, "confirmed bounded acceptance"):
+                launcher.run_job(directory / "submission.json")
+            run.assert_called_once()
+        self.assertEqual(launcher.read_json(directory / "worker-status.json")["status"], "failed")
+
     def test_permission_renewal_has_fresh_consent_and_never_installs_or_continues(self):
         root = self.directory.parent.parent
         launcher.write_json(root / "study.json", self.study)
