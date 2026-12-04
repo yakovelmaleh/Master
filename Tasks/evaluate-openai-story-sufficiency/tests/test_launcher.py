@@ -148,6 +148,96 @@ class LauncherTests(unittest.TestCase):
                            "--execute-approved-canonical", "--job-label", "one-batch"])
             submit.assert_called_once()
 
+    def test_cached_completion_requires_separate_consent_pins_review_and_never_chains(self):
+        root = self.directory.parent.parent
+        launcher.write_json(root / "study.json", self.study)
+        launcher.write_json(root / "prepared.json", {})
+        path = self.storage / "cached-approved.json"
+        stage = launcher.cached_completion.STAGE
+        approved = {"storage_request_limit": 100, "batch": {"cell": "Jira-20-text"}, "cell_result": {"threshold": .5}}
+        launcher.write_json(path, approved)
+        review = {"review_path": str(path), "review_sha256": launcher.file_hash(path),
+                  "implementation_sha256": "fixture"}
+        args = [*self.args, "--stage", stage, "--cached-completion-review", str(path)]
+        with patch.object(launcher.subprocess, "check_output") as commands, redirect_stderr(io.StringIO()):
+            for extra in ([], ["--execute-approved-canonical"],
+                          ["--execute-approved-cached-completion", "--job-label", "again"]):
+                with self.assertRaises(SystemExit):
+                    launcher.main([*args, *extra])
+            with self.assertRaises(SystemExit):
+                launcher.main(["--stage", "canonical-validate", "--cached-completion-review", str(path),
+                               "--execute-approved-cached-completion", "--job-label", "again"])
+            commands.assert_not_called()
+        with patch.object(launcher.cached_completion, "queued_review", return_value=review), patch.object(
+            launcher.subprocess, "check_output", side_effect=["", "911"]
+        ), redirect_stdout(io.StringIO()):
+            launcher.main([*args, "--execute-approved-cached-completion"])
+        directory = root / "jobs" / stage
+        def completed(command, check):
+            self.assertEqual(command[2:4], [str(launcher.CACHED_COMPLETION_TASK / "cached_completion.py"), "execute"])
+            self.assertIn("--execute-approved-completion", command)
+            value = {"schema": "sufficiency-cached-validation-result-v1", "stage": stage,
+                     "review_sha256": launcher.digest(approved), "model_calls": 0,
+                     "batch": approved["batch"], "cell_result": approved["cell_result"],
+                     "authorizes_continuation": False}
+            launcher.write_json(directory / "local-result.json", value)
+            launcher.write_json(directory / "result.json", {**value, "storage_requests_used": 50})
+        with patch.dict(launcher.os.environ, {"SLURM_JOB_ID": "911"}), patch.object(
+            launcher.subprocess, "run", side_effect=completed
+        ) as run, redirect_stdout(io.StringIO()):
+            with patch.object(launcher.cached_completion, "queued_review", return_value={**review, "changed": True}):
+                with self.assertRaisesRegex(ValueError, "Queued cached-completion"):
+                    launcher.run_job(directory / "submission.json")
+                run.assert_not_called()
+            with patch.object(launcher.cached_completion, "queued_review", return_value=review):
+                launcher.run_job(directory / "submission.json")
+                with self.assertRaises(FileExistsError):
+                    launcher.run_job(directory / "submission.json")
+            run.assert_called_once()
+        self.assertFalse(launcher.read_json(directory / "worker-status.json")["authorizes_continuation"])
+
+    def test_canonical_scientific_worker_pins_and_requires_explicit_runner_binding(self):
+        root = self.directory.parent.parent
+        launcher.write_json(root / "study.json", self.study)
+        launcher.write_json(root / "prepared.json", {})
+        path = self.storage / "canonical-batch-approved.json"
+        approved = {"storage_request_limit": 100, "max_model_requests": 3}
+        launcher.write_json(path, approved)
+        review = {"review_path": str(path), "review_sha256": launcher.file_hash(path),
+                  "implementation_sha256": "fixture"}
+        args = [*self.args, "--stage", "canonical-validate", "--canonical-review", str(path),
+                "--execute-approved-canonical", "--job-label", "bound"]
+        with patch.object(launcher.canonical_scoring, "queued_review", return_value=review), patch.object(
+            launcher.subprocess, "check_output", side_effect=["", "912"]
+        ), redirect_stdout(io.StringIO()):
+            launcher.main(args)
+        directory = root / "jobs/canonical-validate-bound"
+        plan = launcher.read_json(directory / "submission.json")
+        self.assertEqual(plan["canonical_review"], review)
+        self.assertEqual(plan["runner_binding_sha256"], launcher.runner_binding.implementation_hash())
+        def completed(command, check):
+            self.assertEqual(command[2:4], [str(launcher.CACHED_COMPLETION_TASK / "bound_scoring.py"), "execute"])
+            self.assertEqual(command[-2:], ["--runner-binding-sha256", plan["runner_binding_sha256"]])
+            value = {"schema": "sufficiency-canonical-job-result-v2", "stage": "canonical-validate",
+                     "review_sha256": launcher.digest(approved), "model_requests": 1,
+                     "authorizes_continuation": False}
+            launcher.write_json(directory / "local-result.json", value)
+            launcher.write_json(directory / "result.json", {**value, "storage_requests_used": 50})
+            launcher.write_json(directory / "runner-binding.started", {
+                "review_sha256": launcher.digest(approved), "runner_binding_sha256": plan["runner_binding_sha256"],
+                "original_runner_sha256": launcher.file_hash(launcher.runner_binding.ORIGINAL)})
+        with patch.dict(launcher.os.environ, {"SLURM_JOB_ID": "912"}), patch.object(
+            launcher.canonical_scoring, "queued_review", return_value=review
+        ), patch.object(launcher.subprocess, "run", side_effect=completed) as run, redirect_stdout(io.StringIO()):
+            with patch.object(launcher.runner_binding, "implementation_hash", return_value="changed"):
+                with self.assertRaisesRegex(ValueError, "Queued runner binding"):
+                    launcher.run_job(directory / "submission.json")
+                run.assert_not_called()
+            launcher.run_job(directory / "submission.json")
+            with self.assertRaises(FileExistsError):
+                launcher.run_job(directory / "submission.json")
+            run.assert_called_once()
+
     def pilot_resolution_submission(self):
         root = self.directory.parent.parent
         launcher.write_json(root / "study.json", self.study)
