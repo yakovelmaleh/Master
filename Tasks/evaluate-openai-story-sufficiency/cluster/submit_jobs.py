@@ -74,6 +74,11 @@ CANONICAL_TASK = TASK.parent / "canonicalize-openai-sufficiency-scoring"
 sys.path.insert(0, str(CANONICAL_TASK))
 import canonical_scoring
 
+CACHED_COMPLETION_TASK = TASK.parent / "finish-openai-sufficiency-validation"
+sys.path.insert(0, str(CACHED_COMPLETION_TASK))
+import cached_completion
+import runner_binding
+
 MODEL_STAGES = ("preflight", "smoke", "validate", "seal", "test", "report")
 INSPECTION_STAGES = ("inspect-storage", "inspect-failure")
 EVALUATION_STAGES = tuple("eval-" + stage for stage in SAFE_EVAL_STAGES)
@@ -88,6 +93,7 @@ STAGES = ("prepare", *INSPECTION_STAGES, *MODEL_STAGES, "diagnose-smoke", "resol
           pilot_resolution.STAGE,
           *amend_scoring.STAGES,
           *canonical_scoring.STAGES,
+          cached_completion.STAGE,
           *EVALUATION_STAGES)
 
 
@@ -204,6 +210,10 @@ def submit(args):
         canonical_scoring.queued_review(root, external_path(args.canonical_review), args.stage, args.job_label)
         if args.stage in canonical_scoring.STAGES else None
     )
+    cached_completion_review = (
+        cached_completion.queued_review(root, external_path(args.cached_completion_review))
+        if args.stage == cached_completion.STAGE else None
+    )
     directory = job_directory(root, args.stage, args.job_label)
     manifest = directory / "submission.json"
     script = render(args, manifest)
@@ -241,6 +251,7 @@ def submit(args):
             "pilot_resolution_approved": args.execute_approved_pilot_resolution,
             "amendment_approved": args.execute_approved_amendment,
             "canonical_approved": args.execute_approved_canonical,
+            "cached_completion_approved": args.execute_approved_cached_completion,
             "storage": str(storage), "run_id": run_id, "source": str(source),
             "study_sha256": digest(current), "launcher_sha256": file_hash(Path(__file__)),
             "script_sha256": file_hash(script_path),
@@ -279,6 +290,10 @@ def submit(args):
             plan["amendment_review"] = amendment_review
         if canonical_review is not None:
             plan["canonical_review"] = canonical_review
+            if args.stage in canonical_scoring.runtime.STAGES:
+                plan["runner_binding_sha256"] = runner_binding.implementation_hash()
+        if cached_completion_review is not None:
+            plan["cached_completion_review"] = cached_completion_review
         if args.stage == "eval-report":
             plan["validation_report_helper_sha256"] = validation_resolution.implementation_hash()
             plan["pilot_report_helper_sha256"] = pilot_resolution.implementation_hash()
@@ -331,6 +346,8 @@ def run_job(manifest):
         raise ValueError("Missing separate amendment-stage approval.")
     if stage in canonical_scoring.STAGES and plan.get("canonical_approved") is not True:
         raise ValueError("Missing separate canonical-stage approval.")
+    if stage == cached_completion.STAGE and plan.get("cached_completion_approved") is not True:
+        raise ValueError("Missing separate cached-completion approval.")
     if stage not in (*MODEL_STAGES, *EVALUATION_STAGES, *amend_scoring.runtime.STAGES,
                      *canonical_scoring.runtime.STAGES, pilot_failure.NUMERIC, "inspect-failure") and plan.get("job_label") is not None:
         raise ValueError("Job labels require a reviewed model stage or failure inspection.")
@@ -409,6 +426,12 @@ def run_job(manifest):
         review = plan["canonical_review"]
         if canonical_scoring.queued_review(root, external_path(review["review_path"]), stage, plan.get("job_label")) != review:
             raise ValueError("Queued canonical review, policy or evidence changed.")
+        if stage in canonical_scoring.runtime.STAGES and plan.get("runner_binding_sha256") != runner_binding.implementation_hash():
+            raise ValueError("Queued runner binding changed.")
+    if stage == cached_completion.STAGE:
+        review = plan["cached_completion_review"]
+        if cached_completion.queued_review(root, external_path(review["review_path"])) != review:
+            raise ValueError("Queued cached-completion review or evidence changed.")
     if stage in MODEL_STAGES:
         review = plan["model_review"]
         if model_review(root, stage, review["approval_path"], signature(plan["source"])) != review:
@@ -422,11 +445,36 @@ def run_job(manifest):
     status = {"status": "running", "job_id": job_id, "cloud_access": stage != "prepare"}
     write_json(status_path, status)
     try:
-        if stage in canonical_scoring.STAGES:
+        if stage == cached_completion.STAGE:
             subprocess.run([
-                sys.executable, "-u", str(CANONICAL_TASK / "canonical_scoring.py"), "execute",
+                sys.executable, "-u", str(CACHED_COMPLETION_TASK / "cached_completion.py"), "execute",
+                "--root", str(root), "--review", plan["cached_completion_review"]["review_path"],
+                "--execute-approved-completion",
+            ], check=True)
+            result = read_json(directory / "result.json")
+            approved = read_json(plan["cached_completion_review"]["review_path"])
+            if (result.get("stage") != stage or result.get("schema") != "sufficiency-cached-validation-result-v1"
+                    or result.get("review_sha256") != digest(approved) or result.get("model_calls") != 0
+                    or result.get("cell_result") != approved["cell_result"] or result.get("batch") != approved["batch"]
+                    or result.get("authorizes_continuation") is not False
+                    or type(result.get("storage_requests_used")) is not int
+                    or not 0 <= result["storage_requests_used"] <= 100
+                    or {k: v for k, v in result.items() if k != "storage_requests_used"}
+                    != read_json(directory / "local-result.json")):
+                raise ValueError("Cached completion lacks a confirmed bounded result.")
+            write_json(status_path, {**status, "status": "succeeded", "stage": stage,
+                                    "authorizes_continuation": False})
+            print("CACHED_COMPLETION_COMPLETE; local installation and continuation require separate approval.")
+            return
+        if stage in canonical_scoring.STAGES:
+            scientific = stage in canonical_scoring.runtime.STAGES
+            entrypoint = (CACHED_COMPLETION_TASK / "bound_scoring.py" if scientific
+                          else CANONICAL_TASK / "canonical_scoring.py")
+            subprocess.run([
+                sys.executable, "-u", str(entrypoint), "execute",
                 "--root", str(root), "--review", plan["canonical_review"]["review_path"],
                 "--execute-approved-canonical",
+                *(["--runner-binding-sha256", plan["runner_binding_sha256"]] if scientific else []),
             ], check=True)
             result = read_json(directory / "result.json")
             approved = read_json(plan["canonical_review"]["review_path"])
@@ -442,6 +490,11 @@ def run_job(manifest):
                     or {k: v for k, v in result.items() if k != "storage_requests_used"}
                     != read_json(directory / "local-result.json")):
                 raise ValueError("Canonical stage lacks confirmed bounded result evidence.")
+            if scientific and read_json(directory / "runner-binding.started") != {
+                "review_sha256": digest(approved), "runner_binding_sha256": plan["runner_binding_sha256"],
+                "original_runner_sha256": file_hash(runner_binding.ORIGINAL),
+            }:
+                raise ValueError("Canonical result lacks its exact runner binding.")
             write_json(status_path, {**status, "status": "succeeded", "stage": stage,
                                     "authorizes_continuation": False})
             print("CANONICAL_STAGE_COMPLETE; no subsequent stage authorized or submitted.")
@@ -867,6 +920,8 @@ def main(argv=None):
     parser.add_argument("--execute-approved-amendment", action="store_true")
     parser.add_argument("--canonical-review", type=Path, help="Separate canonical scoring activation or stage review.")
     parser.add_argument("--execute-approved-canonical", action="store_true")
+    parser.add_argument("--cached-completion-review", type=Path, help="Separate zero-model cached-cell completion review.")
+    parser.add_argument("--execute-approved-cached-completion", action="store_true")
     parser.add_argument("--approval", type=Path, help="Private model approval, for preflight only.")
     parser.add_argument("--job-label", help="Unique label for a separately reviewed model-stage invocation.")
     parser.add_argument("--execute", type=Path, help=argparse.SUPPRESS)
@@ -874,6 +929,12 @@ def main(argv=None):
     if args.execute:
         run_job(args.execute)
     else:
+        if args.stage == cached_completion.STAGE:
+            if (not args.cached_completion_review or args.job_label
+                    or (not args.execute_approved_cached_completion and not args.dry_run)):
+                parser.error("Cached completion needs its own review/consent and no label.")
+        elif args.cached_completion_review or args.execute_approved_cached_completion:
+            parser.error("Cached-completion consent cannot authorize another stage.")
         if args.stage in canonical_scoring.STAGES:
             if not args.canonical_review or (not args.execute_approved_canonical and not args.dry_run):
                 parser.error("Canonical stage needs its own fresh review and consent.")
