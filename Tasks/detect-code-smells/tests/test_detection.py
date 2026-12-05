@@ -866,6 +866,35 @@ class DetectionTests(RuntimeCase):
             detectors.report_path({"Package": "demo", "Type": "A"},
                                   {"qualified_columns": ["Package", "Type"]}, source, index)
 
+    def test_java_default_package_marker_maps_only_real_unqualified_types(self):
+        source = self.storage / "source"
+        (source / "wrapper").mkdir(parents=True)
+        (source / "named").mkdir()
+        (source / "wrapper/Downloader.java").write_text("public class Downloader {}")
+        (source / "named/Downloader.java").write_text("package demo; public class Downloader {}")
+        spec = {"qualified_columns": ["Package", "Type"]}
+        row = {"Package": "(default package)", "Type": "Downloader"}
+        index = detectors.source_index(source, "java")
+        self.assertEqual("wrapper/Downloader.java", detectors.report_path(row, spec, source, index))
+        self.assertEqual("named/Downloader.java", detectors.report_path(
+            {"Package": "demo", "Type": "Downloader"}, spec, source, index))
+        with self.assertRaises(detectors.ReportAttributionIncomplete):
+            detectors.report_path({**row, "Type": "Missing"}, spec, source, index)
+        (source / "Duplicate.java").write_text("class Downloader {}")
+        ambiguous = {}
+        self.assertIsNone(detectors.report_path(
+            row, spec, source, detectors.source_index(source, "java"), ambiguous))
+        self.assertEqual(["Duplicate.java", "wrapper/Downloader.java"],
+                         ambiguous["(default package).Downloader"])
+
+    def test_java_non_utf8_source_is_explicitly_incomplete_not_silently_decoded(self):
+        source = self.storage / "source"
+        source.mkdir()
+        (source / "Legacy.java").write_bytes(b"// legacy apostrophe: \x92\nclass Legacy {}\n")
+        with self.assertRaises(detectors.NativeAnalysisIncomplete) as raised:
+            detectors.source_index(source, "java")
+        self.assertEqual(["source_encoding:Legacy.java"], raised.exception.reasons)
+
     def test_trial_and_unpinned_tools_rejected(self):
         profile = self.profile()
         path = self.storage / "profile.json"

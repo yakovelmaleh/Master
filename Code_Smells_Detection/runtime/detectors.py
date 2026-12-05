@@ -188,13 +188,18 @@ def source_index(source, language):
         name = path.relative_to(source).as_posix()
         index[name].add(name)
         if language == "java":
-            text = path.read_text(encoding="utf-8")
+            try:
+                text = path.read_text(encoding="utf-8")
+            except UnicodeDecodeError as error:
+                raise NativeAnalysisIncomplete(["source_encoding:" + name]) from error
             # Only unique qualified declarations are usable; ambiguous or absent attribution fails.
             text = re.sub(r"/\*.*?\*/|//[^\n]*|\"(?:\\.|[^\"\\])*\"", " ", text, flags=re.S)
             package = re.search(r"\bpackage\s+([\w.]+)\s*;", text)
             prefix = package.group(1) + "." if package else ""
             for declaration in re.findall(r"\b(?:class|interface|enum|record)\s+(\w+)", text):
                 index[prefix + declaration].add(name)
+                if package is None:
+                    index["(default package)." + declaration].add(name)
         elif language == "python":
             module = name[:-3].replace("/", ".")
             index[module].add(name)

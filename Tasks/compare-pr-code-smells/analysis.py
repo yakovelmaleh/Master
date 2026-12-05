@@ -100,6 +100,7 @@ def analyze_source(args, source, required, artifacts, targets, java_profile, jav
             finally:
                 copy_reports(work, artifacts / "native" / language)
             common.verify_original_files(source, original)
+            reasons.extend(language + ":native:" + reason for reason in value.get("reasons", []))
             needed = {p for p, lang in required.items() if lang == language}
             missing = needed - set(value["coverage"])
             reasons.extend(p + ":uncovered_changed_file" for p in sorted(missing))
