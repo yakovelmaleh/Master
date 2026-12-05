@@ -109,6 +109,31 @@ class ArchiveTests(unittest.TestCase):
         self.assertFalse((self.root / "escaped.py").exists())
 
 
+class NativeReasonTests(unittest.TestCase):
+    def test_native_root_cause_is_retained_with_missing_coverage(self):
+        class NativeGap(ValueError):
+            reasons = ["magic_number_literal"]
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            source.mkdir()
+            (source / "A.java").write_text("class A {}")
+            native = SimpleNamespace(
+                execute=Mock(side_effect=NativeGap()),
+                NativeAnalysisIncomplete=NativeGap,
+                ReportAttributionIncomplete=type("AttributionGap", (ValueError,), {}),
+            )
+            with patch.object(analysis.parser_tools, "index", return_value={"A.java": {"status": "complete"}}):
+                result = analysis.analyze_source(
+                    SimpleNamespace(parser_tools=root, scratch=root), source, {"A.java": "java"},
+                    root / "audit", {}, {}, root, Mock(), native)
+            self.assertEqual("pending", result["status"])
+            self.assertEqual(["A.java:uncovered_changed_file", "java:native:magic_number_literal"],
+                             result["reasons"])
+            self.assertEqual([], result["findings"])
+
+
 class PairProofTests(unittest.TestCase):
     def info(self):
         return {"repository": "owner/repo", "revision": "a" * 40,
