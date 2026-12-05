@@ -156,9 +156,36 @@ that DAOS-1540 or all 860 stories will become labelable.
 
 The original after-only run and its cancelled-job checkpoints remain untouched.
 
+## Updating the Java adapter without changing the frozen parent
+
+The completed-story metadata and study are bound to the original parent runtime.
+Passing a newer checkout as `--parent-repo` fails those integrity checks, even
+when the cohort files themselves have not changed. Keep that argument pinned.
+
+For a reviewed Java repair, pass
+`--java-adapter /path/to/new/controller/Code_Smells_Detection/runtime/detectors.py`
+to both `qualify` and `process`, alongside the newly installed and qualified
+`--java-profile`. Preparation still uses the original parent and evidence parser.
+The explicit adapter is loaded separately, using the frozen parent's shared
+helpers; it does not replace the parent's canonical detector module or evidence
+collector. Qualification must therefore exercise this exact combined environment.
+Omitting the option preserves the original adapter selection.
+
+Comparison qualifications and run manifests record `java_adapter_sha256` in
+addition to the parent runtime, controller, binary/profile and tool fingerprints.
+Changing adapter bytes invalidates qualification and existing output reuse.
+Always use a fresh output directory after such a change; never modify the frozen
+study, its metadata binding, or an active controller to make hashes agree.
+
+The repaired Java binary's known incomplete-analysis diagnostics are recognized
+only for its exact qualified artifact name and SHA256. They remain incomplete
+with no findings/coverage; unknown errors, licensing failures and unreviewed
+binaries still fail visibly. The syntax-only prototype is not selected by this
+option and remains outside primary labels.
+
 ## Acceptance evidence
 
-The focused offline suite covers 30 cases; the 13 existing after-only
+The focused offline suite covers 34 cases; the 13 existing after-only
 regressions also pass. Allocated native qualification exercises all eight
 Python and four C# rules, Java finding introduction, equal-count replacement,
 renames, line shifts and suppression controls.
@@ -168,3 +195,10 @@ verified both pinned snapshots and complete coverage of its changed Python file:
 **0 introduced, 0 resolved, 1 persisting** (`R0914`, `run_agent`). It also
 reproduced the result from preserved checkpoints. This is one real PR, not a
 claim that all 860 stories are complete or that every PR is labelable.
+
+Adapter rollout qualification job `25149422` passed with the original
+`code-smells-012` parent and the explicit repaired adapter. It passed 34 runtime
+regressions, strict repaired-tool qualification and all native comparison
+controls, then verified the unchanged 860-story selection and frozen partitions.
+The approved source counts remain Apache 78, IntelDAOS 39, MongoDB 78 and
+RedHat 665. This validates the rollout combination, not full-cohort label counts.

@@ -24,6 +24,7 @@ from .prepare import frozen_frame
 
 
 JAVA_COMMUNITY_SHA256 = "92b17ae9d286a6d932d3bc67a5b1763e876ea4776275619a18fb3ede48765dc4"
+JAVA_NUMERIC_REPAIR_SHA256 = "aef470bc6def35816c5c449c9565c0511a25439d52f2349623088f654c7cec11"
 NATIVE_GAPS = {
     "magic_number_literal": r'Exception while parsing literal number \(during Magic Number detection\)\. '
                             r'For input string: "[^\r\n"]*"',
@@ -51,7 +52,9 @@ def check_native_messages(messages, profile, best_effort=False):
     reasons = []
     remaining = messages
     if profile["language"] == "java" and any(
-            item["name"] == "DesigniteJavaCommunity.jar" and item["sha256"] == JAVA_COMMUNITY_SHA256
+            (item["name"], item["sha256"]) in {
+                ("DesigniteJavaCommunity.jar", JAVA_COMMUNITY_SHA256),
+                ("DesigniteJavaNumericRepair.jar", JAVA_NUMERIC_REPAIR_SHA256)}
             for item in profile["artifacts"]):
         for reason, pattern in NATIVE_GAPS.items():
             if re.search(pattern, messages):

@@ -16,6 +16,56 @@ import matching
 from shared import Incomplete, blob_sha, digest, read, sha, write
 import snapshots
 import workflow
+import shared
+
+
+class AdapterTests(unittest.TestCase):
+    def test_explicit_adapter_uses_parent_helpers_without_replacing_frozen_modules(self):
+        parent = SimpleNamespace(MARKER="frozen", source_hash=lambda: "parent-hash")
+        evidence, original, streaming = Mock(), Mock(), Mock()
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "detectors.py"
+            path.write_text("from .common import MARKER\nvalue = MARKER + '-repaired'\n")
+            with patch.object(shared.importlib, "import_module",
+                              side_effect=[parent, evidence, original, streaming]), \
+                    patch.dict(sys.modules, {"Code_Smells_Detection.runtime.common": parent,
+                                             "Code_Smells_Detection.runtime.detectors": original}), \
+                    patch.object(sys, "path", list(sys.path)):
+                common, observed_evidence, adapter, observed_streaming = shared.runtime(temporary, path)
+                self.assertIs(common, parent)
+                self.assertIs(observed_evidence, evidence)
+                self.assertIs(observed_streaming, streaming)
+                self.assertEqual("frozen-repaired", adapter.value)
+                self.assertEqual("parent-hash", common.source_hash())
+                self.assertEqual(path.resolve(), Path(adapter.__file__))
+                self.assertIs(sys.modules["Code_Smells_Detection.runtime.detectors"], original)
+
+    def test_default_runtime_retains_original_adapter(self):
+        modules = [Mock() for _ in range(4)]
+        with patch.object(shared.importlib, "import_module", side_effect=modules), \
+                patch.object(sys, "path", list(sys.path)):
+            self.assertEqual(tuple(modules), shared.runtime("/frozen-parent"))
+
+    def test_adapter_change_invalidates_comparison_qualification_binding(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "detectors.py"
+            path.write_text("version = 1\n")
+            write(root / "qualified.json", {"status": "succeeded"})
+            native = SimpleNamespace(__file__=str(path), load_profile=lambda _: {},
+                                     qualified=lambda *_: root)
+            common = SimpleNamespace(source_hash=lambda: "frozen-parent")
+            args = SimpleNamespace(tools=root, parser_tools=root, storage=root, java_profile=root)
+            with patch.object(workflow.tools, "verify_installation", return_value={}), \
+                    patch.object(workflow.tools, "require_qualified", return_value={}), \
+                    patch.object(workflow.parser_tools, "verify", return_value={}), \
+                    patch.object(workflow.after, "catalog", return_value={}):
+                first = workflow.context(args, common, native)[0]
+                path.write_text("version = 2\n")
+                second = workflow.context(args, common, native)[0]
+            self.assertEqual(first["runtime_sha256"], second["runtime_sha256"])
+            self.assertNotEqual(first["java_adapter_sha256"], second["java_adapter_sha256"])
+            self.assertNotEqual(digest(first), digest(second))
 
 
 class ArchiveTests(unittest.TestCase):

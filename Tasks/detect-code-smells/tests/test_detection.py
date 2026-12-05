@@ -367,6 +367,26 @@ class DetectionTests(RuntimeCase):
             detectors.check_native_messages(warning + "Unknown analysis skipped due to memory overflow.", profile)
         self.assertNotIsInstance(raised.exception, detectors.NativeAnalysisIncomplete)
 
+    def test_repaired_binary_retains_explicit_gaps_only_for_exact_qualified_artifact(self):
+        profile = self.profile()
+        artifact = {"name": "DesigniteJavaNumericRepair.jar",
+                    "sha256": detectors.JAVA_NUMERIC_REPAIR_SHA256}
+        profile["artifacts"] = [artifact]
+        warning = "Some future analysis skipped due to memory overflow."
+        with self.assertRaises(detectors.NativeAnalysisIncomplete) as raised:
+            detectors.check_native_messages(warning, profile, best_effort=True)
+        self.assertEqual(["native_analysis_memory_skip"], raised.exception.reasons)
+        for message in ("Trial edition", "License expired", "Unexpected exception",
+                        "java.lang.OutOfMemoryError", "failed to load configuration"):
+            with self.subTest(message=message), self.assertRaises(ValueError) as raised:
+                detectors.check_native_messages(warning + "\n" + message, profile, best_effort=True)
+            self.assertNotIsInstance(raised.exception, detectors.NativeAnalysisIncomplete)
+        for changed in ({**artifact, "sha256": "b" * 64}, {**artifact, "name": "unreviewed.jar"}):
+            with self.subTest(artifact=changed), self.assertRaises(ValueError) as raised:
+                detectors.check_native_messages(warning, {**profile, "artifacts": [changed]},
+                                                best_effort=True)
+            self.assertNotIsInstance(raised.exception, detectors.NativeAnalysisIncomplete)
+
     def test_native_failure_is_strict_without_opt_in_and_hard_failures_block_opt_in_labels(self):
         path, profile, records = self.bounded_fixture(["native", "clean"])
         with mock.patch.object(detectors, "qualified", return_value=self.storage), mock.patch.object(
