@@ -79,6 +79,10 @@ sys.path.insert(0, str(CACHED_COMPLETION_TASK))
 import cached_completion
 import runner_binding
 
+TOKEN_WINDOW_TASK = TASK.parent / "run-openai-sufficiency-token-windows"
+sys.path.insert(0, str(TOKEN_WINDOW_TASK))
+import token_windows
+
 MODEL_STAGES = ("preflight", "smoke", "validate", "seal", "test", "report")
 INSPECTION_STAGES = ("inspect-storage", "inspect-failure")
 EVALUATION_STAGES = tuple("eval-" + stage for stage in SAFE_EVAL_STAGES)
@@ -94,6 +98,7 @@ STAGES = ("prepare", *INSPECTION_STAGES, *MODEL_STAGES, "diagnose-smoke", "resol
           *amend_scoring.STAGES,
           *canonical_scoring.STAGES,
           cached_completion.STAGE,
+          *token_windows.policy.STAGES,
           *EVALUATION_STAGES)
 
 
@@ -214,6 +219,12 @@ def submit(args):
         cached_completion.queued_review(root, external_path(args.cached_completion_review))
         if args.stage == cached_completion.STAGE else None
     )
+    token_window_review = (
+        token_windows.queued_review(root, external_path(args.token_window_review), args.stage, args.job_label)
+        if args.stage in token_windows.policy.STAGES else None
+    )
+    if args.stage in ("canonical-validate", "canonical-test") and (root / "token-window-policy.json").exists():
+        raise ValueError("Installed token-window policy requires window-validate/window-test.")
     directory = job_directory(root, args.stage, args.job_label)
     manifest = directory / "submission.json"
     script = render(args, manifest)
@@ -252,6 +263,7 @@ def submit(args):
             "amendment_approved": args.execute_approved_amendment,
             "canonical_approved": args.execute_approved_canonical,
             "cached_completion_approved": args.execute_approved_cached_completion,
+            "token_window_approved": args.execute_approved_token_window,
             "storage": str(storage), "run_id": run_id, "source": str(source),
             "study_sha256": digest(current), "launcher_sha256": file_hash(Path(__file__)),
             "script_sha256": file_hash(script_path),
@@ -294,6 +306,8 @@ def submit(args):
                 plan["runner_binding_sha256"] = runner_binding.implementation_hash()
         if cached_completion_review is not None:
             plan["cached_completion_review"] = cached_completion_review
+        if token_window_review is not None:
+            plan["token_window_review"] = token_window_review
         if args.stage == "eval-report":
             plan["validation_report_helper_sha256"] = validation_resolution.implementation_hash()
             plan["pilot_report_helper_sha256"] = pilot_resolution.implementation_hash()
@@ -348,8 +362,11 @@ def run_job(manifest):
         raise ValueError("Missing separate canonical-stage approval.")
     if stage == cached_completion.STAGE and plan.get("cached_completion_approved") is not True:
         raise ValueError("Missing separate cached-completion approval.")
+    if stage in token_windows.policy.STAGES and plan.get("token_window_approved") is not True:
+        raise ValueError("Missing separate token-window approval.")
     if stage not in (*MODEL_STAGES, *EVALUATION_STAGES, *amend_scoring.runtime.STAGES,
-                     *canonical_scoring.runtime.STAGES, pilot_failure.NUMERIC, "inspect-failure") and plan.get("job_label") is not None:
+                     *canonical_scoring.runtime.STAGES, "window-validate", "window-test",
+                     pilot_failure.NUMERIC, "inspect-failure") and plan.get("job_label") is not None:
         raise ValueError("Job labels require a reviewed model stage or failure inspection.")
     directory = job_directory(root, stage, plan.get("job_label"))
     if (manifest != directory / "submission.json"
@@ -423,6 +440,8 @@ def run_job(manifest):
         if amend_scoring.queued_review(root, external_path(review["review_path"]), stage, plan.get("job_label")) != review:
             raise ValueError("Queued amendment review, policy or evidence changed.")
     if stage in canonical_scoring.STAGES:
+        if stage in ("canonical-validate", "canonical-test") and (root / "token-window-policy.json").exists():
+            raise ValueError("Installed token-window policy forbids an old long-running prediction job.")
         review = plan["canonical_review"]
         if canonical_scoring.queued_review(root, external_path(review["review_path"]), stage, plan.get("job_label")) != review:
             raise ValueError("Queued canonical review, policy or evidence changed.")
@@ -432,6 +451,10 @@ def run_job(manifest):
         review = plan["cached_completion_review"]
         if cached_completion.queued_review(root, external_path(review["review_path"])) != review:
             raise ValueError("Queued cached-completion review or evidence changed.")
+    if stage in token_windows.policy.STAGES:
+        review = plan["token_window_review"]
+        if token_windows.queued_review(root, external_path(review["review_path"]), stage, plan.get("job_label")) != review:
+            raise ValueError("Queued token-window review or implementation changed.")
     if stage in MODEL_STAGES:
         review = plan["model_review"]
         if model_review(root, stage, review["approval_path"], signature(plan["source"])) != review:
@@ -445,6 +468,38 @@ def run_job(manifest):
     status = {"status": "running", "job_id": job_id, "cloud_access": stage != "prepare"}
     write_json(status_path, status)
     try:
+        if stage in token_windows.policy.STAGES:
+            subprocess.run([
+                sys.executable, "-u", str(TOKEN_WINDOW_TASK / "token_windows.py"), "execute",
+                "--root", str(root), "--review", plan["token_window_review"]["review_path"],
+                "--execute-approved-token-window",
+            ], check=True)
+            result = read_json(directory / "result.json")
+            approved = read_json(plan["token_window_review"]["review_path"])
+            renewal = stage == token_windows.policy.RENEW
+            schema = "sufficiency-token-window-renewal-result-v1" if renewal else "sufficiency-token-window-result-v1"
+            if (result.get("stage") != stage or result.get("schema") != schema
+                    or result.get("review_sha256") != digest(approved)
+                    or result.get("authorizes_continuation") is not False
+                    or result.get("historical_reservations_released") is not False
+                    or type(result.get("model_requests")) is not int
+                    or not 0 <= result["model_requests"] <= approved["max_model_requests"]
+                    or type(result.get("storage_requests_used")) is not int
+                    or not 0 <= result["storage_requests_used"] <= approved["storage_request_limit"]
+                    or {k: v for k, v in result.items() if k != "storage_requests_used"}
+                    != read_json(directory / "local-result.json")):
+                raise ValueError("Token window lacks a confirmed bounded result.")
+            outcome = result.get("result", {})
+            if not renewal and (type(outcome.get("paused")) is not bool
+                                or type(outcome.get("batch_complete")) is not bool
+                                or type(outcome.get("cell_complete")) is not bool
+                                or outcome["paused"] == outcome["batch_complete"]
+                                or (outcome["paused"] and outcome["cell_complete"])):
+                raise ValueError("A pause cannot be reported as batch completion.")
+            write_json(status_path, {**status, "status": "succeeded", "stage": stage,
+                                    "paused": outcome.get("paused", False), "authorizes_continuation": False})
+            print("TOKEN_WINDOW_COMPLETE; no local installation or next window automatically authorized.")
+            return
         if stage == cached_completion.STAGE:
             subprocess.run([
                 sys.executable, "-u", str(CACHED_COMPLETION_TASK / "cached_completion.py"), "execute",
@@ -922,6 +977,8 @@ def main(argv=None):
     parser.add_argument("--execute-approved-canonical", action="store_true")
     parser.add_argument("--cached-completion-review", type=Path, help="Separate zero-model cached-cell completion review.")
     parser.add_argument("--execute-approved-cached-completion", action="store_true")
+    parser.add_argument("--token-window-review", type=Path, help="Separate token-window renewal or execution review.")
+    parser.add_argument("--execute-approved-token-window", action="store_true")
     parser.add_argument("--approval", type=Path, help="Private model approval, for preflight only.")
     parser.add_argument("--job-label", help="Unique label for a separately reviewed model-stage invocation.")
     parser.add_argument("--execute", type=Path, help=argparse.SUPPRESS)
@@ -929,6 +986,13 @@ def main(argv=None):
     if args.execute:
         run_job(args.execute)
     else:
+        if args.stage in token_windows.policy.STAGES:
+            if not args.token_window_review or (not args.execute_approved_token_window and not args.dry_run):
+                parser.error("Token-window stages require their own review and consent.")
+            if (args.stage != token_windows.policy.RENEW) != (args.job_label is not None):
+                parser.error("Only prediction windows require a new label.")
+        elif args.token_window_review or args.execute_approved_token_window:
+            parser.error("Token-window consent cannot authorize another stage.")
         if args.stage == cached_completion.STAGE:
             if (not args.cached_completion_review or args.job_label
                     or (not args.execute_approved_cached_completion and not args.dry_run)):
@@ -1028,7 +1092,8 @@ def main(argv=None):
                 parser.error("Supply --approval for preflight only.")
         elif args.execute_approved_stage or args.approval or (
             args.job_label is not None and args.stage not in (*EVALUATION_STAGES, *amend_scoring.runtime.STAGES,
-                                                            *canonical_scoring.runtime.STAGES, pilot_failure.NUMERIC, "inspect-failure")
+                                                            *canonical_scoring.runtime.STAGES, "window-validate", "window-test",
+                                                            pilot_failure.NUMERIC, "inspect-failure")
         ):
             parser.error("Model-stage flags cannot be used for preparation or storage inspection.")
         if args.stage in INSPECTION_STAGES and not args.execute_approved_inspection and not args.dry_run:

@@ -79,6 +79,61 @@ class LauncherTests(unittest.TestCase):
             run.assert_called_once()
         self.assertFalse(launcher.read_json(directory / "worker-status.json")["authorizes_continuation"])
 
+    def test_token_windows_have_distinct_consent_labels_pins_and_no_chaining(self):
+        root = self.directory.parent.parent
+        launcher.write_json(root / "study.json", self.study)
+        launcher.write_json(root / "prepared.json", {})
+        for stage in launcher.token_windows.policy.STAGES:
+            renewal = stage == launcher.token_windows.policy.RENEW
+            label = [] if renewal else ["--job-label", "window-01"]
+            path = self.storage / (stage + ".json")
+            approved = {"storage_request_limit": 100, "max_model_requests": 0 if renewal else 288}
+            launcher.write_json(path, approved)
+            review = {"review_path": str(path), "review_sha256": launcher.file_hash(path),
+                      "implementation_sha256": "fixture"}
+            args = [*self.args, "--stage", stage, "--token-window-review", str(path), *label]
+            with patch.object(launcher.subprocess, "check_output") as commands, redirect_stderr(io.StringIO()):
+                for extra in ([], ["--execute-approved-canonical"]):
+                    with self.assertRaises(SystemExit):
+                        launcher.main([*args, *extra])
+                with self.assertRaises(SystemExit):
+                    launcher.main([*self.args, "--stage", stage, "--token-window-review", str(path),
+                                   "--execute-approved-token-window", *([] if not renewal else ["--job-label", "bad"])])
+                with self.assertRaises(SystemExit):
+                    launcher.main(["--stage", "canonical-validate", "--token-window-review", str(path),
+                                   "--execute-approved-token-window"])
+                commands.assert_not_called()
+            with patch.object(launcher.token_windows, "queued_review", return_value=review), patch.object(
+                launcher.subprocess, "check_output", side_effect=["", "912"]
+            ), redirect_stdout(io.StringIO()):
+                launcher.main([*args, "--execute-approved-token-window"])
+            directory = root / "jobs" / (stage + ("" if renewal else "-window-01"))
+            def completed(command, check):
+                self.assertEqual(command[2:4], [str(launcher.TOKEN_WINDOW_TASK / "token_windows.py"), "execute"])
+                self.assertIn("--execute-approved-token-window", command)
+                value = {"schema": "sufficiency-token-window-renewal-result-v1" if renewal else "sufficiency-token-window-result-v1",
+                         "stage": stage, "review_sha256": launcher.digest(approved), "model_requests": 0,
+                         "authorizes_continuation": False, "historical_reservations_released": False}
+                if not renewal:
+                    value["result"] = {"paused": True, "batch_complete": False, "cell_complete": False}
+                launcher.write_json(directory / "local-result.json", value)
+                launcher.write_json(directory / "result.json", {**value, "storage_requests_used": 50})
+            with patch.dict(launcher.os.environ, {"SLURM_JOB_ID": "912"}), patch.object(
+                launcher.subprocess, "run", side_effect=completed
+            ) as run, redirect_stdout(io.StringIO()):
+                with patch.object(launcher.token_windows, "queued_review", return_value={**review, "changed": True}):
+                    with self.assertRaisesRegex(ValueError, "Queued token-window"):
+                        launcher.run_job(directory / "submission.json")
+                    run.assert_not_called()
+                with patch.object(launcher.token_windows, "queued_review", return_value=review):
+                    launcher.run_job(directory / "submission.json")
+                    with self.assertRaises(FileExistsError):
+                        launcher.run_job(directory / "submission.json")
+                run.assert_called_once()
+            status = launcher.read_json(directory / "worker-status.json")
+            self.assertEqual(status["paused"], not renewal)
+            self.assertFalse(status["authorizes_continuation"])
+
     def test_amended_batch_requires_label_and_its_own_review(self):
         with redirect_stderr(io.StringIO()), patch.object(launcher, "submit") as submit:
             for extra in ([], ["--amendment-review", "/private/review"],
