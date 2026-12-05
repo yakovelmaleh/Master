@@ -2,6 +2,7 @@
 
 import hashlib
 import importlib
+import importlib.util
 from pathlib import Path
 import sys
 
@@ -35,7 +36,18 @@ def blob_sha(content):
     return hashlib.sha1(b"blob " + str(len(content)).encode() + b"\0" + content).hexdigest()
 
 
-def runtime(repo):
+def runtime(repo, java_adapter=None):
     sys.path.insert(0, str(repo))
-    return tuple(importlib.import_module("Code_Smells_Detection.runtime." + name)
-                 for name in ("common", "evidence", "detectors", "streaming"))
+    common, evidence, detectors, streaming = (
+        importlib.import_module("Code_Smells_Detection.runtime." + name)
+        for name in ("common", "evidence", "detectors", "streaming"))
+    if java_adapter is not None:
+        path = Path(java_adapter).resolve()
+        if not path.is_file() or path.suffix != ".py":
+            raise ValueError("Java adapter must be a reviewed Python source file.")
+        # Retain the frozen parent's helpers without replacing its canonical modules.
+        spec = importlib.util.spec_from_file_location(
+            "Code_Smells_Detection.runtime._comparison_java_adapter", path)
+        detectors = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(detectors)
+    return common, evidence, detectors, streaming

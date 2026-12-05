@@ -1,6 +1,7 @@
 """Resumable PR comparisons and whole-story exports on unchanged partitions."""
 
 from collections import Counter
+from pathlib import Path
 import csv
 import io
 import os
@@ -23,6 +24,7 @@ def context(args, common, detectors):
     tool = detectors.qualified(args.storage, profile)
     binding = {"protocol": PROTOCOL, "source_sha256": source_hash(),
                "runtime_sha256": common.source_hash(), "installation_sha256": digest(installation),
+               "java_adapter_sha256": sha(Path(detectors.__file__)),
                "parser_installation_sha256": digest(parsers), "java_profile_sha256": digest(profile),
                "java_qualification_sha256": sha(tool / "qualified.json"),
                "qualifications": {lang: digest(tools.require_qualified(args.tools, lang))

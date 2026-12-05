@@ -38,6 +38,9 @@ actual unqualified declarations; unresolved and ambiguous entities remain blocke
 Non-UTF-8 Java source now produces an explicit `source_encoding:<path>` incomplete
 reason instead of aborting a batch with an uncaught decoding exception. It is not
 silently decoded with a guessed encoding.
+Recognized native analysis-gap handling also accepts the exact qualified repaired
+JAR checksum, not arbitrary binaries with its filename. Recognized gaps retain
+unknown labels; unknown errors and licensing failures remain hard failures.
 
 ## Provenance and license
 
@@ -129,3 +132,7 @@ The generated profile is not automatically promoted into the production qualifie
 tool store. Any rollout requires review, full comparison qualification under the
 new binary/profile fingerprint and a new output directory. Never reuse old
 detector results as though they came from the repaired binary.
+For production comparison against the frozen cohort, keep the original
+`--parent-repo` and explicitly select the reviewed adapter with `--java-adapter`
+as documented in the sibling comparison task. Qualify that exact combination
+before processing; do not point the frozen-parent argument at the repair checkout.

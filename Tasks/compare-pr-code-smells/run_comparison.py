@@ -15,6 +15,8 @@ def main():
     parser.add_argument("--stage", choices=("setup", "prepare", "qualify", "process"), required=True)
     for name in ("parser-tools", "tools", "parent-repo", "study", "analysis", "output", "storage", "java-profile"):
         parser.add_argument("--" + name, type=Path)
+    parser.add_argument("--java-adapter", type=Path,
+                        help="Reviewed Java adapter source; the frozen parent runtime remains unchanged.")
     parser.add_argument("--scratch", type=Path, default=Path("/tmp"))
     parser.add_argument("--source", choices=tuple(population.EXPECTED))
     parser.add_argument("--story")
@@ -39,7 +41,7 @@ def main():
         if getattr(args, name) is None:
             parser.error("--" + name.replace("_", "-") + " is required.")
         setattr(args, name, getattr(args, name).resolve())
-    common, evidence, detectors, _ = runtime(args.parent_repo)
+    common, evidence, detectors, _ = runtime(args.parent_repo, args.java_adapter)
     if args.stage == "qualify":
         import qualification
         with common.lock(args.parser_tools / "comparison-qualification.lock"):
