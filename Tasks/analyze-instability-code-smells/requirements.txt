@@ -1,0 +1,7 @@
+numpy
+pandas
+scipy
+scikit-learn
+joblib
+xgboost==2.1.4
+XlsxWriter==3.2.9
