@@ -1,0 +1,27 @@
+{
+  "seed": 7,
+  "bootstrap_samples": 2000,
+  "split": "pooled_finish_60_20_20",
+  "primary_state": "introduced",
+  "variants": ["baseline", "balanced"],
+  "models": {
+    "RF": [
+      {"n_estimators": 200, "max_depth": null, "min_samples_leaf": 2},
+      {"n_estimators": 200, "max_depth": 12, "min_samples_leaf": 4}
+    ],
+    "XGB": [
+      {"n_estimators": 100, "max_depth": 3, "learning_rate": 0.1},
+      {"n_estimators": 200, "max_depth": 2, "learning_rate": 0.05}
+    ],
+    "NN": [
+      {"hidden_layer_sizes": [100], "max_iter": 600, "alpha": 0.001},
+      {"hidden_layer_sizes": [100, 50], "max_iter": 600, "alpha": 0.01}
+    ],
+    "LR": [
+      {"C": 0.1, "max_iter": 2000},
+      {"C": 1.0, "max_iter": 2000}
+    ]
+  },
+  "first_stage": {"n_estimators": 200, "max_depth": 8, "min_samples_leaf": 4},
+  "forward_blocks": 5
+}
