@@ -317,6 +317,8 @@ def paired_interval(baseline, augmented, samples, seed):
 
 def report(output):
     verify_seal(output)
+    from pathlib import Path
+    parent_modules(Path(read(output / "prepared.json")["parent_repo"]))
     config = read(output / "protocol.json")
     cells = read(output / "matrix.json")["cells"]
     completion = read(output / "test_complete.json")

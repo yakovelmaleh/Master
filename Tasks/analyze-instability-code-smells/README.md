@@ -141,3 +141,14 @@ The observational input/exclusion caveats above apply.
 These are association/eligibility results, **not completed model results**.
 No actual smell-training or held-out prediction scores are claimed by this
 qualification note. The observed-K ablation remains a retrospective experiment.
+
+## Standalone report recovery
+
+The report stage initializes the pinned parent modules independently; its
+regression test invokes the CLI in a fresh process without `PYTHONPATH`.
+For an already sealed run produced before this fix, retain the original
+controller and provide its recorded parent's `Tasks/jira-url-to-instability-model`
+directory through `PYTHONPATH` when invoking only `--stage report`. Preserve the
+failed-stage record and log, and verify seal/test hashes before and after recovery.
+Do not replace the original controller, rewrite manifests, retrain models or
+regenerate held-out predictions to repair a report.

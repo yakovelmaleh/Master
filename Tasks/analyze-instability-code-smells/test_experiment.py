@@ -1,7 +1,10 @@
 import copy
 from datetime import datetime, timedelta, timezone
 import importlib
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -186,7 +189,15 @@ class ExperimentTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 modeling.train(output)
             modeling.test(output)
-            report = modeling.report(output)
+            environment = os.environ.copy()
+            environment.pop("PYTHONPATH", None)
+            completed = subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("run_task.py")),
+                 "--stage", "report", "--output", str(output)],
+                cwd=name, env=environment, capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+            report = read(output / "status/report.json")["result"]
             self.assertEqual(report["paired_comparisons"], 8)
             for record in read(output / "model_report.json")["cells"]:
                 self.assertEqual(record["row_count"], 12)
